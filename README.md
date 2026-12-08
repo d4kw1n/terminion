@@ -7,7 +7,7 @@ to Termius, built with Rust + Tauri and a GPU-rendered terminal.
 
 ## Download
 
-The latest private build is available under **Releases**:
+The latest build is available under **Releases**:
 [github.com/d4kw1n/terminion/releases/latest](https://github.com/d4kw1n/terminion/releases/latest)
 
 - `Terminion_0.1.5_x64-setup.exe` — per-user installer.
@@ -173,7 +173,8 @@ Authentication errors and host-key mismatches are treated as fatal and do not lo
 │  FtpManager ─────── plain FTP (RFC 959), streaming transfers │
 │  ForwardManager ─── local / remote / SOCKS5 tunnels          │
 │  SQLite (WAL) ───── hosts, keys, snippets, known hosts       │
-│  DPAPI ──────────── passwords and private keys at rest       │
+│  SQLCipher ──────── whole database encrypted at rest         │
+│  DPAPI / Argon2id ─ data key, passwords and private keys     │
 └───────────────▲──────────────────────────────────────────────┘
                 │ russh (pure Rust SSH-2 client)
 ┌───────────────┴──────────────────────────────────────────────┐
