@@ -97,7 +97,9 @@ export function SftpView({ tab, active, embedded = false, onCollapse }: SftpView
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [selected, setSelected] = useState<Set<string>>(new Set());
-  const [lastIndex, setLastIndex] = useState<number | null>(null);
+  // Anchor for shift-range selection, stored as a path so re-sorting the list
+  // cannot turn it into a stale position.
+  const [lastAnchor, setLastAnchor] = useState<string | null>(null);
   const [sort, setSort] = useState<{ key: SortKey; dir: 1 | -1 }>({ key: "name", dir: 1 });
   const [pathEditing, setPathEditing] = useState(false);
   const [pathDraft, setPathDraft] = useState("");
@@ -117,6 +119,9 @@ export function SftpView({ tab, active, embedded = false, onCollapse }: SftpView
 
   const sftpIdRef = useRef<string | null>(null);
   const requestRef = useRef(0);
+  const previewRef = useRef(0);
+  const unmountedRef = useRef(false);
+  const surfaceRef = useRef<HTMLDivElement>(null);
 
   const host = hosts.find((h) => h.id === tab.hostId) ?? null;
   const color = host ? hostColor(host) : "#7c5cff";
@@ -182,7 +187,7 @@ export function SftpView({ tab, active, embedded = false, onCollapse }: SftpView
         if (request !== requestRef.current) return;
         setListing({ path: result.path, entries: result.entries });
         setSelected(new Set());
-        setLastIndex(null);
+        setLastAnchor(null);
         patchTab(tab.id, { status: "connected", error: undefined });
       } catch (err) {
         if (request !== requestRef.current) return;
@@ -199,6 +204,7 @@ export function SftpView({ tab, active, embedded = false, onCollapse }: SftpView
   // Connect once when the tab mounts.
   useEffect(() => {
     let cancelled = false;
+    unmountedRef.current = false;
     if (!tab.hostId) return;
     setLoading(true);
     markStatus("connecting");
@@ -230,6 +236,7 @@ export function SftpView({ tab, active, embedded = false, onCollapse }: SftpView
       });
     return () => {
       cancelled = true;
+      unmountedRef.current = true;
       const id = sftpIdRef.current;
       if (id) {
         fs.disconnect(id).catch(() => {});
@@ -262,6 +269,12 @@ export function SftpView({ tab, active, embedded = false, onCollapse }: SftpView
     markStatus("connecting");
     try {
       const info = await fs.connect(tab.hostId);
+      // The tab may have been closed while the connect was in flight; drop the
+      // session we just created instead of leaking it.
+      if (unmountedRef.current) {
+        void fs.disconnect(info.id);
+        return;
+      }
       sftpIdRef.current = info.id;
       setSftpId(info.id);
       setHome(info.home);
@@ -275,6 +288,7 @@ export function SftpView({ tab, active, embedded = false, onCollapse }: SftpView
       });
       await loadDir(info.id, info.home);
     } catch (err) {
+      if (unmountedRef.current) return;
       const message = String(err);
       setError(message);
       setLoading(false);
@@ -284,15 +298,30 @@ export function SftpView({ tab, active, embedded = false, onCollapse }: SftpView
   };
 
   // Detect a dead file-transfer channel while the tab is in the foreground.
+  // The probe only reports; it stops itself once the channel is gone so it does
+  // not keep hammering a dead session.
   useEffect(() => {
     if (!active || !sftpId) return;
     let disposed = false;
+    let failures = 0;
     const timer = window.setInterval(() => {
       fs.home(sftpId)
+        .then(() => {
+          if (disposed) return;
+          failures = 0;
+          // A successful probe must clear the banner, otherwise one hiccup
+          // leaves the error screen up forever.
+          setError((current) => (current ? null : current));
+          markStatus("connected");
+        })
         .catch((err) => {
           if (disposed) return;
-          setError(String(err));
-          markStatus("disconnected", String(err));
+          failures += 1;
+          if (failures < 2) return;
+          const message = String(err);
+          setError(message);
+          markStatus("disconnected", message);
+          window.clearInterval(timer);
         });
     }, 25_000);
     return () => {
@@ -327,6 +356,9 @@ export function SftpView({ tab, active, embedded = false, onCollapse }: SftpView
     setSort((prev) =>
       prev.key === key ? { key, dir: prev.dir === 1 ? -1 : 1 } : { key, dir: 1 },
     );
+    // The anchor is a position in the old order; drop it rather than select a
+    // wrong range on the next shift-click.
+    setLastAnchor(null);
   };
 
   const handleRowClick = (event: MouseEvent, file: RemoteFile, index: number) => {
@@ -335,18 +367,21 @@ export function SftpView({ tab, active, embedded = false, onCollapse }: SftpView
       if (next.has(file.path)) next.delete(file.path);
       else next.add(file.path);
       setSelected(next);
-      setLastIndex(index);
+      setLastAnchor(file.path);
       return;
     }
-    if (event.shiftKey && lastIndex !== null) {
-      const [start, end] = lastIndex < index ? [lastIndex, index] : [index, lastIndex];
-      const next = new Set(selected);
-      for (let i = start; i <= end; i++) next.add(sorted[i].path);
-      setSelected(next);
-      return;
+    if (event.shiftKey && lastAnchor) {
+      const anchor = sorted.findIndex((entry) => entry.path === lastAnchor);
+      if (anchor >= 0) {
+        const [start, end] = anchor < index ? [anchor, index] : [index, anchor];
+        const next = new Set(selected);
+        for (let i = start; i <= end && i < sorted.length; i++) next.add(sorted[i].path);
+        setSelected(next);
+        return;
+      }
     }
     setSelected(new Set([file.path]));
-    setLastIndex(index);
+    setLastAnchor(file.path);
   };
 
   const openFile = (file: RemoteFile) => {
@@ -359,9 +394,11 @@ export function SftpView({ tab, active, embedded = false, onCollapse }: SftpView
 
   const openPreview = async (file: RemoteFile) => {
     if (!sftpId) return;
+    const request = ++previewRef.current;
     setPreview({ file, content: "", loading: true });
     try {
       const text = await fs.readText(sftpId, file.path, 512 * 1024);
+      if (request !== previewRef.current) return;
       const replacementCount = (text.match(/\uFFFD/g) ?? []).length;
       if (replacementCount > 3) {
         setPreview({ file, content: "__BINARY__", loading: false });
@@ -369,6 +406,7 @@ export function SftpView({ tab, active, embedded = false, onCollapse }: SftpView
         setPreview({ file, content: text, loading: false });
       }
     } catch (err) {
+      if (request !== previewRef.current) return;
       setPreview(null);
       addToast({ type: "error", title: "Could not preview file", message: String(err) });
     }
@@ -389,6 +427,7 @@ export function SftpView({ tab, active, embedded = false, onCollapse }: SftpView
       id,
       name,
       direction: "download",
+      protocol: isFtp ? "ftp" : "sftp",
       percent: 0,
       bytes: 0,
       totalBytes: 0,
@@ -464,6 +503,7 @@ export function SftpView({ tab, active, embedded = false, onCollapse }: SftpView
         id,
         name,
         direction: "upload",
+        protocol: isFtp ? "ftp" : "sftp",
         percent: 0,
         bytes: 0,
         totalBytes: 0,
@@ -543,10 +583,24 @@ export function SftpView({ tab, active, embedded = false, onCollapse }: SftpView
     }
   };
 
+  /// Reject names that would silently move the entry out of the current folder.
+  const invalidName = (name: string): string | null => {
+    if (!name) return "Enter a name.";
+    if (name === "." || name === "..") return "That name is reserved.";
+    if (/[\\/]/.test(name)) return "A name cannot contain a slash.";
+    if (/[\u0000-\u001f]/.test(name)) return "A name cannot contain control characters.";
+    return null;
+  };
+
   const createFolder = async (name: string) => {
-    if (!sftpId || !name.trim()) return;
+    const trimmed = name.trim();
+    const problem = invalidName(trimmed);
+    if (!sftpId || problem) {
+      if (problem) addToast({ type: "error", title: "Invalid folder name", message: problem });
+      return;
+    }
     try {
-      await fs.mkdir(sftpId, joinPath(currentPath, name.trim()));
+      await fs.mkdir(sftpId, joinPath(currentPath, trimmed));
       setDialog(null);
       refresh();
     } catch (err) {
@@ -555,11 +609,17 @@ export function SftpView({ tab, active, embedded = false, onCollapse }: SftpView
   };
 
   const renameFile = async (file: RemoteFile, name: string) => {
-    if (!sftpId || !name.trim() || name === file.name) {
+    const next = name.trim();
+    if (!sftpId || !next || next === file.name) {
       setDialog(null);
       return;
     }
-    const target = joinPath(parentPath(file.path), name.trim());
+    const problem = invalidName(next);
+    if (problem) {
+      addToast({ type: "error", title: "Invalid name", message: problem });
+      return;
+    }
+    const target = joinPath(parentPath(file.path), next);
     try {
       await fs.rename(sftpId, file.path, target);
       setDialog(null);
@@ -571,11 +631,16 @@ export function SftpView({ tab, active, embedded = false, onCollapse }: SftpView
 
   const chmodFile = async (file: RemoteFile, value: string) => {
     if (!sftpId || !fs.chmod) return;
-    const mode = parseInt(value, 8);
-    if (!Number.isFinite(mode) || mode < 0 || mode > 0o7777) {
-      addToast({ type: "error", title: "Invalid mode", message: "Use an octal mode such as 755." });
+    // Accept 3 or 4 octal digits so setuid/setgid/sticky survive an edit.
+    if (!/^[0-7]{3,4}$/.test(value.trim())) {
+      addToast({
+        type: "error",
+        title: "Invalid mode",
+        message: "Use three or four octal digits, for example 755 or 4755.",
+      });
       return;
     }
+    const mode = parseInt(value.trim(), 8);
     try {
       await fs.chmod(sftpId, file.path, mode);
       setDialog(null);
@@ -596,14 +661,25 @@ export function SftpView({ tab, active, embedded = false, onCollapse }: SftpView
       confirmLabel: "Delete",
       danger: true,
       onConfirm: async () => {
+        const failures: string[] = [];
         for (const file of files) {
           try {
             await fs.delete(sftpId, file.path, file.isDir);
           } catch (err) {
-            addToast({ type: "error", title: `Could not delete ${file.name}`, message: String(err) });
+            failures.push(`${file.name}: ${String(err)}`);
           }
         }
         refresh();
+        if (failures.length > 0) {
+          addToast({
+            type: "error",
+            title:
+              failures.length === files.length
+                ? "Nothing was deleted"
+                : `${failures.length} of ${files.length} items could not be deleted`,
+            message: failures.slice(0, 3).join("\n"),
+          });
+        }
       },
     });
   };
@@ -636,7 +712,7 @@ export function SftpView({ tab, active, embedded = false, onCollapse }: SftpView
             setDialog({
               type: "chmod",
               file,
-              value: (file.permissions ?? 0o644).toString(8).slice(-3),
+              value: (file.permissions ?? 0o644).toString(8).slice(-4),
             }),
         });
       }
@@ -679,22 +755,39 @@ export function SftpView({ tab, active, embedded = false, onCollapse }: SftpView
     },
   ];
 
-  // Native drag & drop (Tauri disables HTML5 file drops).
+  // Native drag & drop (Tauri disables HTML5 file drops). The event is
+  // window-wide, so only accept drops whose pointer is over the file list —
+  // otherwise a file dragged onto the terminal would be uploaded silently.
   useEffect(() => {
     if (!active) return;
     let disposed = false;
     let unlisten: (() => void) | null = null;
+    const overSurface = (position?: { x: number; y: number }) => {
+      const el = surfaceRef.current;
+      if (!el) return false;
+      if (!position) return true;
+      const rect = el.getBoundingClientRect();
+      const ratio = window.devicePixelRatio || 1;
+      const x = position.x / ratio;
+      const y = position.y / ratio;
+      return x >= rect.left && x <= rect.right && y >= rect.top && y <= rect.bottom;
+    };
     (async () => {
       const un = await getCurrentWebview().onDragDropEvent((event) => {
-        const type = event.payload.type;
-        if (type === "enter" || type === "over") {
-          setDropActive(true);
-        } else if (type === "leave") {
+        const payload = event.payload as {
+          type: string;
+          paths?: string[];
+          position?: { x: number; y: number };
+        };
+        const inside = overSurface(payload.position);
+        if (payload.type === "enter" || payload.type === "over") {
+          setDropActive(inside);
+        } else if (payload.type === "leave") {
           setDropActive(false);
-        } else if (type === "drop") {
+        } else if (payload.type === "drop") {
           setDropActive(false);
-          const pathsDropped =
-            (event.payload as { paths?: string[] }).paths ?? [];
+          if (!inside) return;
+          const pathsDropped = payload.paths ?? [];
           if (pathsDropped.length > 0) void uploadPaths(pathsDropped);
         }
       });
@@ -708,7 +801,22 @@ export function SftpView({ tab, active, embedded = false, onCollapse }: SftpView
     };
   }, [active, uploadPaths]);
 
-  // Keep global shortcuts from stealing Ctrl+L inside the path editor.
+  // Ctrl+L focuses the path editor, like a shell.
+  useEffect(() => {
+    if (!active) return;
+    const onKey = (event: KeyboardEvent) => {
+      if (!(event.ctrlKey || event.metaKey) || event.shiftKey || event.altKey) return;
+      if (event.code !== "KeyL" && event.key.toLowerCase() !== "l") return;
+      const target = event.target as HTMLElement | null;
+      if (target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA")) return;
+      event.preventDefault();
+      setPathDraft(currentPath);
+      setPathEditing(true);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [active, currentPath]);
+
   const headerStatus =
     status === "connected"
       ? "Connected"
@@ -887,11 +995,14 @@ export function SftpView({ tab, active, embedded = false, onCollapse }: SftpView
             </button>
           </div>
         ) : (
-          <span className="filebar-hint">{listing ? `${sorted.length} items` : ""}</span>
+          <span className="filebar-hint">
+            {listing ? `${listing.entries.length} items` : ""}
+          </span>
         )}
       </div>
 
       <div
+        ref={surfaceRef}
         className={`sftp-surface ${dropActive ? "is-drop-target" : ""}`}
         onContextMenu={(event) => {
           event.preventDefault();
@@ -899,6 +1010,15 @@ export function SftpView({ tab, active, embedded = false, onCollapse }: SftpView
         }}
       >
         <div className="file-table">
+          {error && listing && (
+            <div className="sftp-error-bar">
+              <Icon name="alert-triangle" size={13} />
+              <span title={error}>{error}</span>
+              <button className="icon-btn" title="Retry" onClick={refresh}>
+                <Icon name="refresh" size={13} />
+              </button>
+            </div>
+          )}
           <div className="file-head">
             <button className="file-col file-col--name" onClick={() => changeSort("name")}>
               Name <span className="sort-arrow">{sortArrow("name")}</span>
@@ -928,7 +1048,7 @@ export function SftpView({ tab, active, embedded = false, onCollapse }: SftpView
                   </div>
                 ))}
               </div>
-            ) : error ? (
+            ) : error && !listing ? (
               <div className="sftp-state">
                 <div className="empty-orb">
                   <Icon name="alert-triangle" size={24} />
@@ -945,8 +1065,11 @@ export function SftpView({ tab, active, embedded = false, onCollapse }: SftpView
                   <button className="btn" onClick={() => tab.hostId && openHostEditor(host ?? undefined)}>
                     Edit host
                   </button>
-                  <button className="btn btn-ghost" onClick={() => closeTab(tab.id)}>
-                    Close tab
+                  <button
+                    className="btn btn-ghost"
+                    onClick={() => (embedded && onCollapse ? onCollapse() : closeTab(tab.id))}
+                  >
+                    {embedded ? "Hide panel" : "Close tab"}
                   </button>
                 </div>
               </div>
@@ -980,7 +1103,10 @@ export function SftpView({ tab, active, embedded = false, onCollapse }: SftpView
                   }}
                   onKeyDown={(event) => {
                     if (event.key === "Enter") openFile(file);
-                    if (event.key === "Delete") deleteFiles([file]);
+                    if (event.key === "Delete") {
+                      // Delete the whole selection when the focused row is part of it.
+                      deleteFiles(selected.has(file.path) ? selectedFiles : [file]);
+                    }
                   }}
                 >
                   <span className="file-name-cell">

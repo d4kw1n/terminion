@@ -60,8 +60,19 @@ export function CommandPalette() {
         ? activeTab
         : lastTerminal ?? state.tabs.find((t) => t.kind === "terminal" && t.sessionId);
     if (target?.sessionId) {
-      void api.terminalRun(target.sessionId, command);
-      state.addToast({ type: "info", title: "Snippet sent", message: target.title });
+      const sessionId = target.sessionId;
+      api
+        .terminalRun(sessionId, command)
+        .then(() =>
+          state.addToast({ type: "info", title: "Snippet sent", message: target.title }),
+        )
+        .catch((err) =>
+          state.addToast({
+            type: "error",
+            title: "Could not send the snippet",
+            message: String(err),
+          }),
+        );
     } else {
       void navigator.clipboard.writeText(command);
       state.addToast({
@@ -202,7 +213,7 @@ export function CommandPalette() {
         .sort((a, b) => (b.lastUsedAt ?? 0) - (a.lastUsedAt ?? 0))
         .slice(0, 4);
       const orderedHosts = favorites
-        ? recentHosts
+        ? hosts.filter((h) => h.favorite).slice(0, 6)
         : [...hosts].slice(0, 6);
       const rest = all.filter((i) => i.kind === "action");
       const hostSection = [...recentHosts, ...orderedHosts]

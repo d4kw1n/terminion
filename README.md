@@ -38,7 +38,7 @@ only if you trust it. SmartScreen may still warn because the certificate is self
 
 ![SFTP browser](docs/sftp.png)
 
-- Unlimited hosts, nested groups, tags, colors, favorites and full-text search.
+- Unlimited hosts, groups, tags, colors, favorites and full-text search.
 - **Double-click a host to connect** (a single click only focuses the row).
 - Quick connect (`user@host:port`) straight from the sidebar search.
 - One-click import of `~/.ssh/config`, including identity files.

@@ -214,10 +214,15 @@ export function HostSidebar() {
 
   const connect = (host: Host) => connectHost(host.id);
 
+  const groupById = useMemo(
+    () => new Map(groups.map((group) => [group.id, group])),
+    [groups],
+  );
+
   const renderHost = (host: Host, showGroup = false) => {
     const live = liveByHost.get(host.id);
     const color = hostColor(host);
-    const groupName = groups.find((g) => g.id === host.groupId)?.name;
+    const groupName = host.groupId ? groupById.get(host.groupId)?.name : undefined;
     return (
       <div
         key={host.id}

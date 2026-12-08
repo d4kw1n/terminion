@@ -24,13 +24,40 @@ export function Modal({
   className = "",
 }: ModalProps) {
   const ref = useRef<HTMLDivElement>(null);
+  // Callers usually pass an inline arrow, so keep the latest callback in a ref:
+  // depending on `onClose` directly would re-run this effect on every parent
+  // render and yank focus back to the first field after each keystroke.
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
 
   useEffect(() => {
     if (!open) return;
+    const previous = document.activeElement as HTMLElement | null;
+    const focusables = () =>
+      Array.from(
+        ref.current?.querySelectorAll<HTMLElement>(
+          'input:not([type=hidden]):not([disabled]), textarea:not([disabled]), select:not([disabled]), button:not([disabled]), [tabindex]:not([tabindex="-1"])',
+        ) ?? [],
+      ).filter((el) => el.offsetParent !== null);
+
     const onKey = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
         event.stopPropagation();
-        onClose();
+        onCloseRef.current();
+        return;
+      }
+      if (event.key !== "Tab") return;
+      const list = focusables();
+      if (list.length === 0) return;
+      const first = list[0];
+      const last = list[list.length - 1];
+      const active = document.activeElement as HTMLElement | null;
+      if (!event.shiftKey && active === last) {
+        event.preventDefault();
+        first.focus();
+      } else if (event.shiftKey && (active === first || !ref.current?.contains(active))) {
+        event.preventDefault();
+        last.focus();
       }
     };
     window.addEventListener("keydown", onKey, true);
@@ -43,8 +70,9 @@ export function Modal({
     return () => {
       window.removeEventListener("keydown", onKey, true);
       window.clearTimeout(timer);
+      previous?.focus?.();
     };
-  }, [open, onClose]);
+  }, [open]);
 
   if (!open) return null;
 

@@ -13,6 +13,7 @@ import type {
   Paths,
   PortForward,
   PortForwardInput,
+  RunningForward,
   Settings,
   Snippet,
   SnippetInput,
@@ -174,11 +175,11 @@ interface AppStore {
 
   importSshConfig: () => Promise<void>;
 
-  saveSnippet: (input: SnippetInput) => Promise<void>;
-  deleteSnippet: (id: number) => Promise<void>;
+  saveSnippet: (input: SnippetInput) => Promise<boolean>;
+  deleteSnippet: (id: number) => Promise<boolean>;
 
-  saveForward: (input: PortForwardInput) => Promise<void>;
-  deleteForward: (id: number) => Promise<void>;
+  saveForward: (input: PortForwardInput) => Promise<boolean>;
+  deleteForward: (id: number) => Promise<boolean>;
   toggleForward: (id: number, run: boolean) => Promise<void>;
 
   deleteKnownHost: (id: number) => Promise<void>;
@@ -208,12 +209,40 @@ export function applyTheme(settings: Settings) {
 }
 
 let settingsSaveTimer: number | null = null;
+let pendingSettings: Settings | null = null;
+const toastTimers = new Map<string, number>();
+
+function persistSettings(settings: Settings) {
+  api.saveSettings(settings).catch((err) => {
+    useStore.getState().addToast({
+      type: "error",
+      title: "Could not save settings",
+      message: String(err),
+    });
+  });
+}
 
 function scheduleSaveSettings(settings: Settings) {
+  pendingSettings = settings;
   if (settingsSaveTimer) window.clearTimeout(settingsSaveTimer);
   settingsSaveTimer = window.setTimeout(() => {
-    api.saveSettings(settings).catch(() => {});
+    settingsSaveTimer = null;
+    const next = pendingSettings;
+    pendingSettings = null;
+    if (next) persistSettings(next);
   }, 240);
+}
+
+// A change made just before the window closes would otherwise be lost.
+if (typeof window !== "undefined") {
+  window.addEventListener("beforeunload", () => {
+    if (settingsSaveTimer !== null) {
+      window.clearTimeout(settingsSaveTimer);
+      settingsSaveTimer = null;
+    }
+    if (pendingSettings) persistSettings(pendingSettings);
+    pendingSettings = null;
+  });
 }
 
 function cleanupTabGroups(tabs: Tab[], groups: TabGroup[]): TabGroup[] {
@@ -254,57 +283,46 @@ export const useStore = create<AppStore>((set, get) => ({
   online: navigator.onLine,
 
   bootstrap: async () => {
-    try {
-      const [
-        hosts,
-        groups,
-        keys,
-        snippets,
-        forwards,
-        knownHosts,
-        localShells,
-        settings,
-        paths,
-        appInfo,
-        running,
-      ] = await Promise.all([
-        api.listHosts(),
-        api.listGroups(),
-        api.listKeys(),
-        api.listSnippets(),
-        api.listForwards(),
-        api.listKnownHosts(),
-        api.listLocalShells(),
-        api.getSettings(),
-        api.getPaths(),
-        api.getAppInfo(),
-        api.listRunningForwards(),
+    // Each slice loads independently: one failing query must not blank the
+    // whole workspace (which reads like data loss).
+    const settle = async <T,>(call: Promise<T>, fallback: T): Promise<T> => {
+      try {
+        return await call;
+      } catch {
+        return fallback;
+      }
+    };
+    const [hosts, groups, keys, snippets, forwards, knownHosts, localShells, settings, paths, appInfo, running] =
+      await Promise.all([
+        settle(api.listHosts(), [] as Host[]),
+        settle(api.listGroups(), [] as Group[]),
+        settle(api.listKeys(), [] as KeyEntry[]),
+        settle(api.listSnippets(), [] as Snippet[]),
+        settle(api.listForwards(), [] as PortForward[]),
+        settle(api.listKnownHosts(), [] as KnownHostEntry[]),
+        settle(api.listLocalShells(), [] as LocalShellInfo[]),
+        settle(api.getSettings(), DEFAULT_SETTINGS),
+        settle(api.getPaths(), null as Paths | null),
+        settle(api.getAppInfo(), null as AppInfo | null),
+        settle(api.listRunningForwards(), [] as RunningForward[]),
       ]);
-      const runningForwards: Record<number, number> = {};
-      for (const entry of running) runningForwards[entry.id] = entry.boundPort;
-      applyTheme(settings);
-      set({
-        hosts,
-        groups,
-        keys,
-        snippets,
-        forwards,
-        knownHosts,
-        localShells,
-        settings,
-        paths,
-        appInfo,
-        runningForwards,
-        ready: true,
-      });
-    } catch (err) {
-      set({ ready: true });
-      get().addToast({
-        type: "error",
-        title: "Could not load your workspace",
-        message: String(err),
-      });
-    }
+    const runningForwards: Record<number, number> = {};
+    for (const entry of running) runningForwards[entry.id] = entry.boundPort;
+    applyTheme(settings);
+    set({
+      hosts,
+      groups,
+      keys,
+      snippets,
+      forwards,
+      knownHosts,
+      localShells,
+      settings,
+      paths,
+      appInfo,
+      runningForwards,
+      ready: true,
+    });
   },
 
   refreshHosts: async () => set({ hosts: await api.listHosts() }),
@@ -458,11 +476,12 @@ export const useStore = create<AppStore>((set, get) => ({
       });
       return;
     }
-    if (tab.kind === "terminal" && tab.sessionId) {
-      api.terminalClose(tab.sessionId).catch(() => {});
-    }
+    // The mounted view owns the session lifecycle: its unmount cleanup calls
+    // the matching disconnect (SFTP or FTP) exactly once.
     if (tab.kind === "sftp" && tab.sftpId) {
-      api.sftpDisconnect(tab.sftpId).catch(() => {});
+      const disconnect =
+        tab.fileProtocol === "ftp" ? api.ftpDisconnect : api.sftpDisconnect;
+      disconnect(tab.sftpId).catch(() => {});
     }
     set((current) => {
       const index = current.tabs.findIndex((t) => t.id === tabId);
@@ -693,18 +712,31 @@ export const useStore = create<AppStore>((set, get) => ({
   setTabDrag: (drag) => set({ tabDrag: drag }),
 
   patchTab: (tabId, patch) =>
-    set((state) => ({
-      tabs: state.tabs.map((t) => (t.id === tabId ? { ...t, ...patch } : t)),
-    })),
+    set((state) => {
+      const index = state.tabs.findIndex((t) => t.id === tabId);
+      if (index < 0) return {};
+      const current = state.tabs[index];
+      const changed = Object.entries(patch).some(
+        ([key, value]) => (current as unknown as Record<string, unknown>)[key] !== value,
+      );
+      if (!changed) return {};
+      const tabs = state.tabs.slice();
+      tabs[index] = { ...current, ...patch };
+      return { tabs };
+    }),
 
   setTabStatus: (tabId, status, error, attempt) =>
-    set((state) => ({
-      tabs: state.tabs.map((t) => {
-        if (t.id !== tabId) return t;
-        if (t.status === status && t.error === error && t.attempt === attempt) return t;
-        return { ...t, status, error, attempt };
-      }),
-    })),
+    set((state) => {
+      const index = state.tabs.findIndex((t) => t.id === tabId);
+      if (index < 0) return {};
+      const current = state.tabs[index];
+      if (current.status === status && current.error === error && current.attempt === attempt) {
+        return {};
+      }
+      const tabs = state.tabs.slice();
+      tabs[index] = { ...current, status, error, attempt };
+      return { tabs };
+    }),
 
   closeTabsForHost: (hostId) => {
     const tabs = get().tabs.filter((t) => t.hostId === hostId);
@@ -740,8 +772,10 @@ export const useStore = create<AppStore>((set, get) => ({
   deleteHost: async (id) => {
     const host = get().hosts.find((h) => h.id === id);
     try {
-      get().closeTabsForHost(id);
+      // Delete first: closing the sessions before a failed delete would leave
+      // the host in place with every tab already gone.
       await api.deleteHost(id);
+      get().closeTabsForHost(id);
       await Promise.all([get().refreshHosts(), get().refreshGroups()]);
       get().addToast({ type: "success", title: "Host deleted", message: host?.label });
     } catch (err) {
@@ -811,8 +845,10 @@ export const useStore = create<AppStore>((set, get) => ({
       await api.saveSnippet(input);
       await get().refreshSnippets();
       get().addToast({ type: "success", title: input.id ? "Snippet updated" : "Snippet added" });
+      return true;
     } catch (err) {
       get().addToast({ type: "error", title: "Could not save snippet", message: String(err) });
+      return false;
     }
   },
 
@@ -820,8 +856,10 @@ export const useStore = create<AppStore>((set, get) => ({
     try {
       await api.deleteSnippet(id);
       await get().refreshSnippets();
+      return true;
     } catch (err) {
       get().addToast({ type: "error", title: "Could not delete snippet", message: String(err) });
+      return false;
     }
   },
 
@@ -830,8 +868,10 @@ export const useStore = create<AppStore>((set, get) => ({
       await api.saveForward(input);
       await get().refreshForwards();
       get().addToast({ type: "success", title: input.id ? "Forward updated" : "Forward added" });
+      return true;
     } catch (err) {
       get().addToast({ type: "error", title: "Could not save forward", message: String(err) });
+      return false;
     }
   },
 
@@ -839,8 +879,10 @@ export const useStore = create<AppStore>((set, get) => ({
     try {
       await api.deleteForward(id);
       await get().refreshForwards();
+      return true;
     } catch (err) {
       get().addToast({ type: "error", title: "Could not delete forward", message: String(err) });
+      return false;
     }
   },
 
@@ -890,12 +932,36 @@ export const useStore = create<AppStore>((set, get) => ({
 
   addToast: (toast) => {
     const id = crypto.randomUUID();
-    set((state) => ({ toasts: [...state.toasts.slice(-3), { ...toast, id }] }));
-    window.setTimeout(() => get().dismissToast(id), toast.type === "error" ? 9000 : 5200);
+    const timer = window.setTimeout(
+      () => get().dismissToast(id),
+      toast.type === "error" ? 9000 : 5200,
+    );
+    toastTimers.set(id, timer);
+    set((state) => {
+      // Keep at most four toasts, but never drop an error in favour of an
+      // informational one.
+      const next = [...state.toasts, { ...toast, id }];
+      while (next.length > 4) {
+        const index = next.findIndex((t) => t.type !== "error");
+        const [dropped] = next.splice(index === -1 ? 0 : index, 1);
+        const droppedTimer = toastTimers.get(dropped.id);
+        if (droppedTimer !== undefined) {
+          window.clearTimeout(droppedTimer);
+          toastTimers.delete(dropped.id);
+        }
+      }
+      return { toasts: next };
+    });
   },
 
-  dismissToast: (id) =>
-    set((state) => ({ toasts: state.toasts.filter((t) => t.id !== id) })),
+  dismissToast: (id) => {
+    const timer = toastTimers.get(id);
+    if (timer !== undefined) {
+      window.clearTimeout(timer);
+      toastTimers.delete(id);
+    }
+    set((state) => ({ toasts: state.toasts.filter((t) => t.id !== id) }));
+  },
 
   setOnline: (online) => set({ online }),
 
@@ -904,18 +970,28 @@ export const useStore = create<AppStore>((set, get) => ({
 
   beginTransfer: (item) =>
     set((state) => {
-      const finished = state.transfers.filter((t) => t.status !== "running").slice(-2);
+      // Append so running and finished rows keep a stable order.
       const running = state.transfers.filter((t) => t.status === "running");
-      return { transfers: [...finished, ...running, item] };
+      const finished = state.transfers.filter((t) => t.status !== "running").slice(-2);
+      return { transfers: [...running, ...finished, item] };
     }),
   updateTransfer: (id, patch) =>
     set((state) => ({
       transfers: state.transfers.map((t) => (t.id === id ? { ...t, ...patch } : t)),
     })),
   endTransfer: (id, patch) =>
-    set((state) => ({
-      transfers: state.transfers.map((t) => (t.id === id ? { ...t, ...patch } : t)),
-    })),
+    set((state) => {
+      const transfers = state.transfers.map((t) =>
+        t.id === id ? { ...t, ...patch } : t,
+      );
+      // Bound the history so a long session cannot grow it without limit.
+      const finished = transfers.filter((t) => t.status !== "running");
+      const excess = finished.length - 20;
+      const drop = new Set(
+        excess > 0 ? finished.slice(0, excess).map((t) => t.id) : [],
+      );
+      return { transfers: drop.size ? transfers.filter((t) => !drop.has(t.id)) : transfers };
+    }),
   dismissTransfer: (id) =>
     set((state) => ({ transfers: state.transfers.filter((t) => t.id !== id) })),
 }));

@@ -95,7 +95,7 @@ export function ForwardsPage() {
         return;
       }
     }
-    await saveForward({
+    const saved = await saveForward({
       id: draft.id,
       hostId: draft.hostId,
       label: draft.label.trim(),
@@ -106,7 +106,7 @@ export function ForwardsPage() {
       targetPort: draft.kind === "dynamic" ? null : Number(draft.targetPort),
       autoStart: draft.autoStart,
     });
-    setDraft(null);
+    if (saved) setDraft(null);
   };
 
   const hostName = (id: number) => hosts.find((h) => h.id === id)?.label ?? "Unknown host";

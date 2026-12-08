@@ -115,6 +115,14 @@ export function TerminalView({
   const [filesMounted, setFilesMounted] = useState(false);
   const [filesOpen, setFilesOpen] = useState(false);
   const searchRef = useRef<HTMLInputElement>(null);
+  const focusTimer = useRef<number | null>(null);
+
+  useEffect(
+    () => () => {
+      if (focusTimer.current !== null) window.clearTimeout(focusTimer.current);
+    },
+    [],
+  );
 
   const host = hosts.find((h) => h.id === tab.hostId) ?? null;
   const isLocal = Boolean(tab.localShell);
@@ -136,7 +144,11 @@ export function TerminalView({
 
   const closeFiles = () => {
     setFilesOpen(false);
-    window.setTimeout(() => terminalRegistry.get(tab.id)?.focus(), 40);
+    if (focusTimer.current !== null) window.clearTimeout(focusTimer.current);
+    focusTimer.current = window.setTimeout(() => {
+      focusTimer.current = null;
+      terminalRegistry.get(tab.id)?.focus();
+    }, 40);
   };
 
   const toggleFiles = () => {
@@ -180,10 +192,13 @@ export function TerminalView({
 
   const copySelection = () => {
     const selection = terminalRegistry.get(tab.id)?.term.getSelection();
-    if (selection) {
-      void navigator.clipboard.writeText(selection);
-      addToast({ type: "success", title: "Copied to clipboard" });
-    }
+    if (!selection) return;
+    navigator.clipboard
+      .writeText(selection)
+      .then(() => addToast({ type: "success", title: "Copied to clipboard" }))
+      .catch(() =>
+        addToast({ type: "warning", title: "Clipboard is not available" }),
+      );
   };
 
   const pasteClipboard = async () => {
@@ -197,7 +212,13 @@ export function TerminalView({
   };
 
   const reconnect = () => {
-    if (!tab.sessionId) return;
+    const handle = terminalRegistry.get(tab.id);
+    // A failed first connection never produced a session id, so there is
+    // nothing to reconnect on the backend — restart the terminal instead.
+    if (!tab.sessionId) {
+      void handle?.reconnect();
+      return;
+    }
     api.terminalReconnect(tab.sessionId).catch((err) => {
       addToast({ type: "error", title: "Could not reconnect", message: String(err) });
     });

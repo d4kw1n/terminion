@@ -268,7 +268,10 @@ export function SettingsPage() {
               ))}
             </select>
           </Row>
-          <Row label="Renderer" description="Auto picks GPU rendering when available.">
+          <Row
+            label="Renderer"
+            description="Auto picks GPU rendering when available. Applies to newly opened tabs."
+          >
             <select
               className="select select--compact"
               value={settings.renderer}
@@ -359,7 +362,7 @@ export function SettingsPage() {
           <div className="about-grid">
             <div className="about-stat">
               <span className="about-label">Version</span>
-              <span className="about-value">{appInfo?.version ?? "0.1.4"}</span>
+              <span className="about-value">{appInfo?.version ?? __APP_VERSION__}</span>
             </div>
             <div className="about-stat">
               <span className="about-label">Platform</span>

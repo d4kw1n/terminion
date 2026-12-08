@@ -329,6 +329,8 @@ export interface TransferItem {
   id: string;
   name: string;
   direction: "upload" | "download";
+  /// Which backend owns the transfer, so cancel targets the right manager.
+  protocol: "sftp" | "ftp";
   percent: number;
   bytes: number;
   totalBytes: number;

@@ -22,6 +22,8 @@ export interface TermHandle {
   fitNow: () => void;
   focus: () => void;
   applySettings: (settings: Settings) => void;
+  /// Retry the session after a failed first connection (no session id yet).
+  reconnect: () => Promise<void>;
   dispose: () => void;
 }
 
@@ -31,6 +33,28 @@ const MINT = "\x1b[38;2;34;211;166m";
 const DIM = "\x1b[2m";
 const RED = "\x1b[38;2;255;107;129m";
 const RESET = "\x1b[0m";
+
+/// One shared AudioContext: browsers cap how many can exist at once, and a
+/// fresh context per bell would hit that limit during a burst.
+let bellContext: AudioContext | null = null;
+function ringBell() {
+  try {
+    const Ctx = window.AudioContext;
+    if (!bellContext) bellContext = new Ctx();
+    const context = bellContext;
+    if (context.state === "suspended") void context.resume();
+    const oscillator = context.createOscillator();
+    const gain = context.createGain();
+    oscillator.frequency.value = 880;
+    gain.gain.value = 0.035;
+    oscillator.connect(gain);
+    gain.connect(context.destination);
+    oscillator.start();
+    oscillator.stop(context.currentTime + 0.07);
+  } catch {
+    /* audio is unavailable */
+  }
+}
 
 export type TerminalSource =
   | { kind: "ssh"; hostId: number }
@@ -72,7 +96,18 @@ export async function mountTerminal(
   const search = new SearchAddon();
   term.loadAddon(fit);
   term.loadAddon(search);
-  term.open(container);
+  try {
+    term.open(container);
+  } catch (err) {
+    // Without a DOM node xterm cannot render; dispose so the addons and the
+    // renderer do not leak, then surface the failure.
+    try {
+      term.dispose();
+    } catch {
+      /* ignore */
+    }
+    throw err;
+  }
 
   const lowMemory = useStore.getState().appInfo?.lowMemory ?? false;
   if (!lowMemory && (settings.renderer === "auto" || settings.renderer === "webgl")) {
@@ -96,6 +131,7 @@ export async function mountTerminal(
   let inputBuffer = "";
   let flushTimer: number | null = null;
   let disposed = false;
+  let connecting = false;
   let observer: ResizeObserver | null = null;
 
   const handle: TermHandle = {
@@ -109,6 +145,7 @@ export async function mountTerminal(
     fitNow: () => {},
     focus: () => {},
     applySettings: () => {},
+    reconnect: async () => {},
     dispose: () => {},
   };
 
@@ -153,21 +190,7 @@ export async function mountTerminal(
   term.onData(queueInput);
   term.onBell(() => {
     if (!useStore.getState().settings.bell) return;
-    try {
-      const Ctx = window.AudioContext;
-      const context = new Ctx();
-      const oscillator = context.createOscillator();
-      const gain = context.createGain();
-      oscillator.frequency.value = 880;
-      gain.gain.value = 0.035;
-      oscillator.connect(gain);
-      gain.connect(context.destination);
-      oscillator.start();
-      oscillator.stop(context.currentTime + 0.07);
-      window.setTimeout(() => void context.close(), 240);
-    } catch {
-      /* audio is unavailable */
-    }
+    ringBell();
   });
   term.onResize(({ cols, rows }) => {
     if (sessionId) api.terminalResize(sessionId, cols, rows).catch(() => {});
@@ -185,34 +208,41 @@ export async function mountTerminal(
     const code = event.code;
     const key = event.key.toLowerCase();
     const is = (c: string, k: string) => code === c || key === k;
+    // Returning false only stops xterm; the event still bubbles to the window
+    // shortcut handler, so mark it handled as well.
+    const handled = () => {
+      event.preventDefault();
+      return false;
+    };
     if (ctrl && event.shiftKey && is("KeyC", "c")) {
       copySelection();
-      return false;
+      return handled();
     }
     // Let the browser deliver one native paste event; xterm handles it.
     // Reading the clipboard here as well would insert the text twice.
     if (ctrl && event.shiftKey && is("KeyV", "v")) return false;
     if (ctrl && !event.shiftKey && is("KeyC", "c") && term.hasSelection()) {
       copySelection();
-      return false;
+      return handled();
     }
     if (ctrl && !event.shiftKey && is("KeyV", "v")) return false;
     if (ctrl && !event.shiftKey && is("KeyF", "f")) {
       options.onSearch?.();
-      return false;
+      return handled();
     }
     if (ctrl && !event.shiftKey && (is("KeyK", "k") || is("KeyP", "p"))) {
       useStore.getState().setPaletteOpen(true);
-      return false;
+      return handled();
     }
     if (ctrl && !event.shiftKey && is("KeyW", "w")) {
       useStore.getState().closeTab(tabId);
-      return false;
+      return handled();
     }
     return true;
   });
 
   const onEvent = (event: TerminalEvent) => {
+    if (disposed) return;
     const store = useStore.getState();
     switch (event.type) {
       case "data": {
@@ -313,33 +343,46 @@ export async function mountTerminal(
   terminalRegistry.set(tabId, handle);
   requestAnimationFrame(fitNow);
 
-  try {
-    const stream =
-      source.kind === "local"
-        ? await api.openLocalShell(source.shellId, term.cols, term.rows, onEvent)
-        : await api.openTerminal(source.hostId, term.cols, term.rows, onEvent);
-    sessionId = stream.sessionId;
-    channel = stream.channel;
-    handle.sessionId = sessionId;
-    handle.channel = channel;
-    if (disposed) {
-      api.terminalClose(sessionId).catch(() => {});
-      return handle;
+  const connect = async () => {
+    if (disposed || connecting) return;
+    connecting = true;
+    // Fit before opening so the PTY is created at the real size instead of
+    // xterm's 80x24 default (which makes the shell reflow on connect).
+    fitNow();
+    try {
+      const stream =
+        source.kind === "local"
+          ? await api.openLocalShell(source.shellId, term.cols, term.rows, onEvent)
+          : await api.openTerminal(source.hostId, term.cols, term.rows, onEvent);
+      sessionId = stream.sessionId;
+      channel = stream.channel;
+      handle.sessionId = sessionId;
+      handle.channel = channel;
+      if (disposed) {
+        api.terminalClose(sessionId).catch(() => {});
+        return;
+      }
+      useStore.getState().patchTab(tabId, { sessionId });
+      // The opening fit can happen before the session id exists, so send the
+      // current size once explicitly and fit again on the next frame.
+      void api.terminalResize(sessionId, term.cols, term.rows).catch(() => {});
+      requestAnimationFrame(fitNow);
+      flushInput();
+      options.onReady?.();
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      useStore.getState().setTabStatus(tabId, "disconnected", message);
+      if (!disposed) {
+        term.write(`\r\n${RED}Could not open the session: ${message}${RESET}\r\n`);
+      }
+    } finally {
+      connecting = false;
     }
-    useStore.getState().patchTab(tabId, { sessionId });
-    // The opening fit can happen before the session id exists, so send the
-    // current size once explicitly and fit again on the next frame.
-    void api.terminalResize(sessionId, term.cols, term.rows).catch(() => {});
-    requestAnimationFrame(fitNow);
-    flushInput();
-    options.onReady?.();
-  } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
-    useStore.getState().setTabStatus(tabId, "disconnected", message);
-    if (!disposed) {
-      term.write(`\r\n${RED}Could not open the session: ${message}${RESET}\r\n`);
-    }
-  }
+  };
+
+  handle.reconnect = connect;
+
+  await connect();
 
   return handle;
 }

@@ -48,8 +48,19 @@ export function SnippetsPage() {
         ? activeTab
         : lastTerminal ?? state.tabs.find((t) => t.kind === "terminal" && t.sessionId);
     if (target?.sessionId) {
-      void api.terminalRun(target.sessionId, snippet.command);
-      addToast({ type: "success", title: "Snippet sent", message: target.title });
+      const sessionId = target.sessionId;
+      api
+        .terminalRun(sessionId, snippet.command)
+        .then(() =>
+          addToast({ type: "success", title: "Snippet sent", message: target.title }),
+        )
+        .catch((err) =>
+          addToast({
+            type: "error",
+            title: "Could not send the snippet",
+            message: String(err),
+          }),
+        );
     } else {
       void navigator.clipboard.writeText(snippet.command);
       addToast({
@@ -70,7 +81,7 @@ export function SnippetsPage() {
       setError("The command cannot be empty.");
       return;
     }
-    await saveSnippet({
+    const saved = await saveSnippet({
       id: draft.id,
       label: draft.label.trim(),
       command: draft.command,
@@ -79,7 +90,8 @@ export function SnippetsPage() {
         .map((t) => t.trim())
         .filter(Boolean),
     });
-    setDraft(null);
+    // Keep the editor open when the write failed so the text is not lost.
+    if (saved) setDraft(null);
   };
 
   return (

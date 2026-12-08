@@ -73,7 +73,9 @@ export function TransferPanel() {
                   <div className="progress-track">
                     <div
                       className={`progress-fill ${transfer.status !== "running" ? `is-${transfer.status}` : ""}`}
-                      style={{ width: `${Math.max(transfer.percent, isRunning ? 2 : 100)}%` }}
+                      style={{
+                        width: `${isRunning ? Math.max(transfer.percent, 2) : transfer.percent}%`,
+                      }}
                     />
                   </div>
                   <div className="transfer-row transfer-meta">
@@ -100,9 +102,13 @@ export function TransferPanel() {
                   title={isRunning ? "Cancel transfer" : "Dismiss"}
                   onClick={() => {
                     if (isRunning) {
-                      api.sftpCancelTransfer(transfer.id).catch(() => {});
-                      api.ftpCancelTransfer(transfer.id).catch(() => {});
-                      update(transfer.id, { status: "cancelled" });
+                      const cancel =
+                        transfer.protocol === "ftp"
+                          ? api.ftpCancelTransfer
+                          : api.sftpCancelTransfer;
+                      cancel(transfer.id)
+                        .then(() => update(transfer.id, { status: "cancelled" }))
+                        .catch(() => {});
                     } else {
                       dismiss(transfer.id);
                     }

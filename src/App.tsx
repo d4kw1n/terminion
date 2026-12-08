@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { memo, useEffect, useMemo } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 
@@ -37,7 +37,11 @@ function probeSessions() {
   const state = useStore.getState();
   for (const tab of state.tabs) {
     if (tab.kind === "terminal" && tab.sessionId && !tab.localShell) {
-      api.terminalProbe(tab.sessionId).catch(() => {});
+      api.terminalProbe(tab.sessionId).catch((err) => {
+        // The probe exists to surface a vanished session; ignoring the error
+        // would leave the tab showing "connected" forever.
+        state.setTabStatus(tab.id, "disconnected", String(err));
+      });
     }
   }
 }
@@ -59,7 +63,7 @@ function PageView({ page }: { page: string }) {
   }
 }
 
-function WorkspacePane({
+const WorkspacePane = memo(function WorkspacePane({
   tab,
   active,
   splitRect,
@@ -116,7 +120,7 @@ function WorkspacePane({
       {tab.kind === "page" && tab.page && <PageView page={tab.page} />}
     </div>
   );
-}
+});
 
 export default function App() {
   const ready = useStore((s) => s.ready);
@@ -125,7 +129,6 @@ export default function App() {
   const split = useStore((s) => s.split);
   const sidebarOpen = useStore((s) => s.sidebarOpen);
   const settings = useStore((s) => s.settings);
-  const [clock, setClock] = useState(0);
 
   const splitRects = useMemo(
     () => (split ? layoutSplitRects(split) : []),
@@ -146,7 +149,6 @@ export default function App() {
   // Keep terminals in sync with appearance settings.
   useEffect(() => {
     for (const handle of terminalRegistry.values()) handle.applySettings(settings);
-    setClock((c) => c + 1);
   }, [
     settings.fontFamily,
     settings.fontSize,
@@ -187,55 +189,59 @@ export default function App() {
   useEffect(() => {
     let disposed = false;
     const unlisteners: (() => void)[] = [];
-    (async () => {
-      const a = await listen<KnownHostAdded>("known-host-added", (event) => {
-        const store = useStore.getState();
-        store.addToast({
-          type: "info",
-          title: "New host key trusted",
-          message: `${event.payload.endpoint} · ${event.payload.fingerprint}`,
-        });
-        store.refreshKnownHosts().catch(() => {});
-      });
-      const c = await listen<HostOsDetected>("host-os-detected", (event) => {
-        const store = useStore.getState();
-        const host = store.hosts.find((item) => item.id === event.payload.hostId);
-        store.setHostOs(event.payload.hostId, event.payload.os);
-        if (host && !host.os) {
+    void (async () => {
+      try {
+        const a = await listen<KnownHostAdded>("known-host-added", (event) => {
+          const store = useStore.getState();
           store.addToast({
             type: "info",
-            title: "Host identified",
-            message: `${host.label}: ${event.payload.os}`,
+            title: "New host key trusted",
+            message: `${event.payload.endpoint} · ${event.payload.fingerprint}`,
           });
-        }
-      });
-      const b = await listen<ForwardStatusEvent>("forward-status", (event) => {
-        const { id, running, error, boundPort } = event.payload;
-        useStore.setState((state) => {
-          const runningForwards = { ...state.runningForwards };
-          if (running && boundPort) runningForwards[id] = boundPort;
-          else delete runningForwards[id];
-          return { runningForwards };
+          store.refreshKnownHosts().catch(() => {});
         });
-        if (error) {
-          useStore.getState().addToast({
-            type: "error",
-            title: "Port forward stopped",
-            message: error,
+        unlisteners.push(a);
+        const c = await listen<HostOsDetected>("host-os-detected", (event) => {
+          const store = useStore.getState();
+          const host = store.hosts.find((item) => item.id === event.payload.hostId);
+          store.setHostOs(event.payload.hostId, event.payload.os);
+          if (host && !host.os) {
+            store.addToast({
+              type: "info",
+              title: "Host identified",
+              message: `${host.label}: ${event.payload.os}`,
+            });
+          }
+        });
+        unlisteners.push(c);
+        const b = await listen<ForwardStatusEvent>("forward-status", (event) => {
+          const { id, running, error, boundPort } = event.payload;
+          useStore.setState((state) => {
+            const runningForwards = { ...state.runningForwards };
+            if (running && boundPort) runningForwards[id] = boundPort;
+            else delete runningForwards[id];
+            return { runningForwards };
           });
+          if (error) {
+            useStore.getState().addToast({
+              type: "error",
+              title: "Port forward stopped",
+              message: error,
+            });
+          }
+        });
+        unlisteners.push(b);
+        if (disposed) {
+          for (const unlisten of unlisteners.splice(0)) unlisten();
         }
-      });
-      if (disposed) {
-        a();
-        b();
-        c();
-      } else {
-        unlisteners.push(a, b, c);
+      } catch {
+        // Registering listeners failed; drop the ones that did succeed.
+        for (const unlisten of unlisteners.splice(0)) unlisten();
       }
     })();
     return () => {
       disposed = true;
-      for (const unlisten of unlisteners) unlisten();
+      for (const unlisten of unlisteners.splice(0)) unlisten();
     };
   }, []);
 
@@ -284,10 +290,17 @@ export default function App() {
   // Global shortcuts.
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
+      // xterm handles several of these itself and marks the event handled.
+      if (event.defaultPrevented) return;
       const ctrl = event.ctrlKey || event.metaKey;
       const code = event.code;
       const key = event.key.toLowerCase();
       const is = (c: string, k: string) => code === c || key === k;
+      const target = event.target as HTMLElement | null;
+      const inTerminal = Boolean(target?.closest?.(".xterm"));
+      // Typing in a form field must not trigger app-level shortcuts: Ctrl+N
+      // would reset the host editor and Ctrl+W would close a live session.
+      const editing = isEditableTarget(event.target) && !inTerminal;
       if (!ctrl) {
         if (event.key === "/" && !isEditableTarget(event.target)) {
           const input = document.querySelector<HTMLInputElement>(
@@ -315,6 +328,7 @@ export default function App() {
         store.setPaletteOpen(true);
         return;
       }
+      if (editing) return;
       if (is("KeyN", "n") && !event.shiftKey) {
         event.preventDefault();
         store.openHostEditor();
@@ -347,7 +361,6 @@ export default function App() {
         return;
       }
       if (is("KeyW", "w") && store.activeTabId) {
-        if (document.querySelector(".xterm-helper-textarea") === document.activeElement) return;
         event.preventDefault();
         store.closeTab(store.activeTabId);
       }
@@ -365,9 +378,6 @@ export default function App() {
     window.addEventListener("focus", onFocus);
     return () => window.removeEventListener("focus", onFocus);
   }, []);
-
-  // clock is only used to nudge layout after settings are applied
-  void clock;
 
   if (!ready) {
     return (
