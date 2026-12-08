@@ -343,7 +343,7 @@ async fn exec_capture(handle: &Handle<ClientHandler>, command: &str) -> Option<S
                         output.extend_from_slice(&data);
                     }
                 }
-                Some(russh::ChannelMsg::ExtendedData { data, ext }) if ext == 1 => {
+                Some(russh::ChannelMsg::ExtendedData { data, ext: 1 }) => {
                     if output.len() < 16 * 1024 {
                         output.extend_from_slice(&data);
                     }

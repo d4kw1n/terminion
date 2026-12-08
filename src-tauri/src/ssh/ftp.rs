@@ -19,7 +19,9 @@ use tokio::sync::Mutex as AsyncMutex;
 
 use crate::db::Db;
 use crate::models::*;
-use crate::ssh::xfer::{file_name_of, join_remote, safe_local_path, unique_download_path, Xfer};
+use crate::ssh::xfer::{
+    file_name_of, join_remote, safe_local_path, sort_entries, unique_download_path, Xfer,
+};
 
 const CHUNK: usize = 64 * 1024;
 
@@ -321,11 +323,7 @@ impl FtpManager {
                 group: parsed.gid().map(|id| id.to_string()),
             });
         }
-        entries.sort_by(|a, b| {
-            b.is_dir
-                .cmp(&a.is_dir)
-                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-        });
+        sort_entries(&mut entries);
         let total = entries.len();
         Ok(DirListing {
             path: resolved,
@@ -353,7 +351,14 @@ impl FtpManager {
     pub async fn delete(&self, id: &str, path: &str, recursive: bool) -> Result<(), String> {
         let entry = self.entry(id)?;
         let mut ftp = entry.stream.lock().await;
-        if ftp.cwd(path).await.is_err() {
+        // `cwd` is the only portable way to tell a file from a folder, but it
+        // moves the session, so remember where it was and always return there.
+        let origin = ftp.pwd().await.ok();
+        let is_dir = ftp.cwd(path).await.is_ok();
+        if let Some(origin) = origin.as_deref() {
+            let _ = ftp.cwd(origin).await;
+        }
+        if !is_dir {
             return ftp
                 .rm(path)
                 .await
@@ -365,7 +370,11 @@ impl FtpManager {
                 .await
                 .map_err(|e| friendly_ftp_error("The folder is not empty", e));
         }
-        delete_dir(&mut ftp, path).await
+        let result = delete_dir(&mut ftp, path).await;
+        if let Some(origin) = origin.as_deref() {
+            let _ = ftp.cwd(origin).await;
+        }
+        result
     }
 
     pub async fn read_text(&self, id: &str, path: &str, max_bytes: u64) -> Result<String, String> {
@@ -676,6 +685,8 @@ async fn delete_dir(ftp: &mut AsyncFtpStream, path: &str) -> Result<(), String> 
                 .map_err(|e| friendly_ftp_error(&format!("Could not delete {name}"), e))?;
         }
     }
+    // Most servers refuse to remove the directory the session is sitting in.
+    let _ = ftp.cwd("..").await;
     ftp.rmdir(path)
         .await
         .map_err(|e| friendly_ftp_error(&format!("Could not remove {path}"), e))

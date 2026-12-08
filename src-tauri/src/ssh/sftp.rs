@@ -12,7 +12,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use crate::db::Db;
 use crate::models::*;
 use crate::ssh::xfer::{
-    collect_local, file_name_of, join_remote, safe_local_path, unique_download_path, Xfer,
+    collect_local, file_name_of, join_remote, safe_local_path, sort_entries, unique_download_path,
+    Xfer,
 };
 use crate::ssh::{
     authenticate, commit_host_key, connect_ssh, host_endpoint, maybe_detect_host_os, ClientHandler,
@@ -272,11 +273,7 @@ impl SftpManager {
             .map_err(|e| format!("Could not open {target}: {e}"))?
             .map(remote_file_from_entry)
             .collect();
-        entries.sort_by(|a, b| {
-            b.is_dir
-                .cmp(&a.is_dir)
-                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-        });
+        sort_entries(&mut entries);
         let total = entries.len();
         Ok(DirListing {
             path: target,
@@ -395,11 +392,25 @@ impl SftpManager {
                 max_bytes / 1024
             ));
         }
-        let bytes = entry
+        // Some servers do not report a size, so cap the read as well rather than
+        // pulling an arbitrarily large file into memory.
+        let mut file = entry
             .session
-            .read(path)
+            .open(path)
             .await
             .map_err(|e| format!("Could not read file: {e}"))?;
+        let mut bytes = Vec::with_capacity(meta.size.unwrap_or(0).min(max_bytes) as usize);
+        (&mut file)
+            .take(max_bytes.saturating_add(1))
+            .read_to_end(&mut bytes)
+            .await
+            .map_err(|e| format!("Could not read file: {e}"))?;
+        if bytes.len() as u64 > max_bytes {
+            return Err(format!(
+                "This file is larger than {} KB — open it in a terminal instead.",
+                max_bytes / 1024
+            ));
+        }
         Ok(String::from_utf8_lossy(&bytes).to_string())
     }
 

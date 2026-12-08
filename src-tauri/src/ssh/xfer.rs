@@ -7,7 +7,18 @@ use std::time::{Duration, Instant};
 
 use tauri::ipc::Channel as EventChannel;
 
-use crate::models::{TransferEvent, TransferResult};
+use crate::models::{RemoteFile, TransferEvent, TransferResult};
+
+/// Directories first, then case-insensitive name order. Lower-cases each name
+/// once instead of once per comparison, which matters for large directories.
+pub(crate) fn sort_entries(entries: &mut Vec<RemoteFile>) {
+    let mut keyed: Vec<(bool, String, RemoteFile)> = entries
+        .drain(..)
+        .map(|entry| (!entry.is_dir, entry.name.to_lowercase(), entry))
+        .collect();
+    keyed.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    entries.extend(keyed.into_iter().map(|(_, _, entry)| entry));
+}
 
 pub(crate) struct Xfer {
     pub(crate) events: EventChannel<TransferEvent>,
@@ -252,7 +263,36 @@ pub(crate) fn safe_local_path(
 
 #[cfg(test)]
 mod tests {
-    use super::sanitize_rel;
+    use super::{sanitize_rel, sort_entries};
+    use crate::models::RemoteFile;
+
+    fn entry(name: &str, is_dir: bool) -> RemoteFile {
+        RemoteFile {
+            name: name.to_string(),
+            path: format!("/{name}"),
+            is_dir,
+            is_symlink: false,
+            size: 0,
+            modified: None,
+            permissions: None,
+            mode: String::new(),
+            owner: None,
+            group: None,
+        }
+    }
+
+    #[test]
+    fn sorts_directories_first_and_ignores_case() {
+        let mut entries = vec![
+            entry("zeta.txt", false),
+            entry("Beta", true),
+            entry("alpha.txt", false),
+            entry("Gamma", true),
+        ];
+        sort_entries(&mut entries);
+        let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["Beta", "Gamma", "alpha.txt", "zeta.txt"]);
+    }
 
     #[test]
     fn strips_windows_traversal_and_drive_prefixes() {

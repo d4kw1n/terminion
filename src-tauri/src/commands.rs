@@ -437,7 +437,6 @@ pub fn save_forward(
             state.forwards.stop(id);
         }
     }
-    let _ = saved.clone();
     Ok(saved)
 }
 

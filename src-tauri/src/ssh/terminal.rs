@@ -49,7 +49,7 @@ struct ConnectedHandles {
 }
 
 enum AttemptOutcome {
-    Connected(ConnectedHandles),
+    Connected(Box<ConnectedHandles>),
     Failed(String),
     /// The user asked to close the session while it was connecting.
     Aborted,
@@ -164,8 +164,8 @@ fn is_fatal(message: &str) -> bool {
         || message.contains("no credentials configured")
         || message.contains("rejected the SSH key")
         || message.contains("Could not read the SSH key")
-        || message.contains("SSH key")
-        || message.contains("passphrase")
+        || message.contains("no key is selected")
+        || message.contains("SSH key no longer exists")
 }
 
 async fn open_connection(
@@ -212,20 +212,22 @@ async fn open_connection(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn attempt_connect(
     db: Arc<Db>,
     known: KnownHosts,
     host_id: i64,
-    cols: u32,
-    rows: u32,
+    cols: &mut u32,
+    rows: &mut u32,
     rx: &mut UnboundedReceiver<SessionCommand>,
+    pending_input: &mut Vec<u8>,
 ) -> AttemptOutcome {
-    let mut task = tokio::spawn(open_connection(db, known, host_id, cols, rows));
+    let mut task = tokio::spawn(open_connection(db, known, host_id, *cols, *rows));
     loop {
         tokio::select! {
             res = &mut task => {
                 return match res {
-                    Ok(Ok(connected)) => AttemptOutcome::Connected(connected),
+                    Ok(Ok(connected)) => AttemptOutcome::Connected(Box::new(connected)),
                     Ok(Err(message)) => AttemptOutcome::Failed(message),
                     Err(join_err) => AttemptOutcome::Failed(format!("Connection task failed: {join_err}")),
                 };
@@ -240,9 +242,14 @@ async fn attempt_connect(
                         task.abort();
                         return AttemptOutcome::Restart;
                     }
-                    Some(SessionCommand::Resize(_, _))
-                    | Some(SessionCommand::Write(_))
-                    | Some(SessionCommand::Probe) => {}
+                    // Keystrokes typed while the handshake runs are kept and
+                    // replayed once the shell exists, instead of being dropped.
+                    Some(SessionCommand::Write(bytes)) => pending_input.extend_from_slice(&bytes),
+                    Some(SessionCommand::Resize(c, r)) => {
+                        *cols = c.max(2);
+                        *rows = r.max(2);
+                    }
+                    Some(SessionCommand::Probe) => {}
                 }
             }
         }
@@ -291,6 +298,9 @@ async fn run_shell(
     let mut pending: Vec<u8> = Vec::with_capacity(8192);
     let mut flush_tick = tokio::time::interval(Duration::from_millis(12));
     flush_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // A clean shell exit sends EOF and then Close. Only treat the channel as
+    // lost when it disappears without that orderly shutdown.
+    let mut saw_eof = false;
 
     if let Some(cmd) = connected
         .host
@@ -358,11 +368,10 @@ async fn run_shell(
                             return ShellOutcome::Stopped;
                         }
                     }
-                    Some(ChannelMsg::ExtendedData { data, ext }) => {
-                        if ext == 1 {
-                            pending.extend_from_slice(&data);
-                        }
+                    Some(ChannelMsg::ExtendedData { data, ext: 1 }) => {
+                        pending.extend_from_slice(&data);
                     }
+                    Some(ChannelMsg::ExtendedData { .. }) => {}
                     Some(ChannelMsg::ExitStatus { exit_status }) => {
                         let _ = flush(&mut pending, events);
                         return ShellOutcome::Ended(Some(exit_status));
@@ -371,8 +380,17 @@ async fn run_shell(
                         let _ = flush(&mut pending, events);
                         return ShellOutcome::Ended(None);
                     }
-                    Some(ChannelMsg::Eof) | Some(ChannelMsg::Close) | None => {
+                    Some(ChannelMsg::Eof) => {
+                        // The shell finished writing; wait for Close instead of
+                        // treating the half-close as a dropped link.
                         let _ = flush(&mut pending, events);
+                        saw_eof = true;
+                    }
+                    Some(ChannelMsg::Close) | None => {
+                        let _ = flush(&mut pending, events);
+                        if saw_eof {
+                            return ShellOutcome::Ended(None);
+                        }
                         return ShellOutcome::Lost("Connection closed by the server".into());
                     }
                     _ => {}
@@ -404,6 +422,7 @@ async fn run_session(
     let mut ever_connected = false;
     let mut auto = settings.auto_reconnect;
     let mut last_reason = String::from("Connection lost");
+    let mut pending_input: Vec<u8> = Vec::new();
 
     loop {
         if attempt > 0 {
@@ -450,8 +469,16 @@ async fn run_session(
             },
         );
 
-        let outcome =
-            attempt_connect(db.clone(), known.clone(), host_id, cols, rows, &mut rx).await;
+        let outcome = attempt_connect(
+            db.clone(),
+            known.clone(),
+            host_id,
+            &mut cols,
+            &mut rows,
+            &mut rx,
+            &mut pending_input,
+        )
+        .await;
         match outcome {
             AttemptOutcome::Aborted => break,
             AttemptOutcome::Restart => {
@@ -494,6 +521,7 @@ async fn run_session(
                 }
             }
             AttemptOutcome::Connected(connected) => {
+                let connected = *connected;
                 attempt = 0;
                 let _ = db.mark_host_used(host_id);
                 auto = settings.auto_reconnect && connected.host.auto_reconnect;
@@ -514,6 +542,12 @@ async fn run_session(
                 let key_type = connected.key_type.clone();
                 let reused = ever_connected;
                 ever_connected = true;
+
+                // Replay anything typed while the handshake was running.
+                if !pending_input.is_empty() {
+                    let typed = std::mem::take(&mut pending_input);
+                    let _ = connected.channel.data_bytes(typed).await;
+                }
 
                 if !emit(
                     &events,

@@ -29,6 +29,23 @@ fn tags_to_str(tags: &[String]) -> String {
         .join(",")
 }
 
+/// `ALTER TABLE ... ADD COLUMN` that tolerates a column which already exists, so
+/// migrations stay idempotent if a previous run was interrupted.
+fn add_column_if_missing(conn: &Connection, table: &str, column: &str, decl: &str) {
+    let present = conn
+        .query_row(
+            "SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2",
+            params![table, column],
+            |_| Ok(()),
+        )
+        .is_ok();
+    if !present {
+        let _ = conn.execute_batch(&format!(
+            "ALTER TABLE {table} ADD COLUMN {column} {decl};"
+        ));
+    }
+}
+
 fn host_from_row(row: &Row<'_>) -> rusqlite::Result<Host> {
     let tags: String = row.get("tags")?;
     let port: i64 = row.get("port")?;
@@ -153,20 +170,19 @@ impl Db {
                 "#,
             )
             .map_err(|e| format!("create schema: {e}"))?;
-            conn.pragma_update(None, "user_version", SCHEMA_VERSION)
-                .map_err(|e| e.to_string())?;
-        }
-        if version > 0 && version < 2 {
-            // Databases created before FTP hosts existed.
-            let _ = conn.execute_batch(
-                "ALTER TABLE hosts ADD COLUMN protocol TEXT NOT NULL DEFAULT 'ssh';",
-            );
-            conn.pragma_update(None, "user_version", SCHEMA_VERSION)
-                .map_err(|e| e.to_string())?;
-        }
-        if version > 0 && version < 3 {
-            // OS/distro is detected after the first successful SSH connection.
-            let _ = conn.execute_batch("ALTER TABLE hosts ADD COLUMN os TEXT;");
+
+            // Additive migrations for databases created by older builds. They run
+            // before `user_version` is bumped so a failure cannot leave the file
+            // marked as current while a column is still missing.
+            if version > 0 && version < 2 {
+                // Databases created before FTP hosts existed.
+                add_column_if_missing(&conn, "hosts", "protocol", "TEXT NOT NULL DEFAULT 'ssh'");
+            }
+            if version > 0 && version < 3 {
+                // OS/distro is detected after the first successful SSH connection.
+                add_column_if_missing(&conn, "hosts", "os", "TEXT");
+            }
+
             conn.pragma_update(None, "user_version", SCHEMA_VERSION)
                 .map_err(|e| e.to_string())?;
         }
@@ -767,12 +783,11 @@ impl Db {
         if input.label.trim().is_empty() {
             return Err("Forward label is required".into());
         }
-        if kind != "dynamic" {
-            if input.target_host.as_deref().unwrap_or("").trim().is_empty()
-                || input.target_port.unwrap_or(0) == 0
-            {
-                return Err("Target host and port are required".into());
-            }
+        if kind != "dynamic"
+            && (input.target_host.as_deref().unwrap_or("").trim().is_empty()
+                || input.target_port.unwrap_or(0) == 0)
+        {
+            return Err("Target host and port are required".into());
         }
         let conn = self.conn.lock().unwrap();
         let id = match input.id {
@@ -855,5 +870,96 @@ impl Db {
         )
         .map_err(|e| e.to_string())?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use rusqlite::Connection;
+
+    use super::Db;
+
+    fn temp_db(tag: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "terminion-test-{tag}-{}.db",
+            uuid::Uuid::new_v4()
+        ))
+    }
+
+    fn columns(path: &PathBuf, table: &str) -> Vec<String> {
+        let conn = Connection::open(path).unwrap();
+        let mut stmt = conn
+            .prepare("SELECT name FROM pragma_table_info(?1)")
+            .unwrap();
+        stmt.query_map([table], |row| row.get::<_, String>(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+    }
+
+    #[test]
+    fn upgrades_a_v1_database_without_losing_rows() {
+        let path = temp_db("v1");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                r#"
+                CREATE TABLE hosts (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    label TEXT NOT NULL,
+                    hostname TEXT NOT NULL,
+                    port INTEGER NOT NULL DEFAULT 22,
+                    username TEXT NOT NULL,
+                    auth_type TEXT NOT NULL DEFAULT 'password',
+                    password_enc TEXT,
+                    key_id INTEGER,
+                    group_id INTEGER,
+                    tags TEXT NOT NULL DEFAULT '',
+                    color TEXT,
+                    favorite INTEGER NOT NULL DEFAULT 0,
+                    startup_command TEXT,
+                    keepalive_secs INTEGER NOT NULL DEFAULT 20,
+                    auto_reconnect INTEGER NOT NULL DEFAULT 1,
+                    created_at INTEGER NOT NULL,
+                    last_used_at INTEGER
+                );
+                INSERT INTO hosts (label, hostname, username, created_at)
+                    VALUES ('old', 'example.com', 'root', 0);
+                PRAGMA user_version = 1;
+                "#,
+            )
+            .unwrap();
+        }
+
+        let db = Db::open(&path).unwrap();
+        let hosts = db.list_hosts().unwrap();
+        assert_eq!(hosts.len(), 1);
+        assert_eq!(hosts[0].protocol, "ssh");
+        assert!(hosts[0].os.is_none());
+        let cols = columns(&path, "hosts");
+        assert!(cols.contains(&"protocol".to_string()));
+        assert!(cols.contains(&"os".to_string()));
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn opening_an_existing_database_twice_is_safe() {
+        let path = temp_db("idempotent");
+        {
+            let db = Db::open(&path).unwrap();
+            db.save_group(crate::models::GroupInput {
+                id: None,
+                name: "Work".into(),
+                color: None,
+                sort: None,
+            })
+            .unwrap();
+        }
+        let db = Db::open(&path).unwrap();
+        assert_eq!(db.list_groups().unwrap().len(), 1);
+        let _ = std::fs::remove_file(&path);
     }
 }
