@@ -21,6 +21,8 @@ export function Rail() {
   const tabs = useStore((s) => s.tabs);
   const activeTabId = useStore((s) => s.activeTabId);
   const online = useStore((s) => s.online);
+  const lockEnabled = useStore((s) => s.lock.enabled);
+  const lockNow = useStore((s) => s.lockNow);
   const setPaletteOpen = useStore((s) => s.setPaletteOpen);
   const openPage = useStore((s) => s.openPage);
 
@@ -69,6 +71,17 @@ export function Rail() {
       </div>
 
       <div className="rail-bottom">
+        {lockEnabled && (
+          <button
+            className="rail-item rail-item--quiet"
+            onClick={() => void lockNow()}
+            title="Lock Terminion (Ctrl+Shift+L)"
+            aria-label="Lock Terminion"
+          >
+            <Icon name="lock" size={19} />
+            <span className="rail-tip">Lock · Ctrl Shift L</span>
+          </button>
+        )}
         <button
           className="rail-item rail-item--quiet"
           onClick={() => setPaletteOpen(true)}

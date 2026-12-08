@@ -7,6 +7,7 @@ import { ConfirmDialog } from "./components/ConfirmDialog";
 import { GroupEditor } from "./components/GroupEditor";
 import { HostEditor } from "./components/HostEditor";
 import { HostSidebar } from "./components/HostSidebar";
+import { LockScreen } from "./components/LockScreen";
 import { Rail } from "./components/Rail";
 import { SftpView } from "./components/SftpView";
 import { TabBar } from "./components/TabBar";
@@ -129,6 +130,7 @@ export default function App() {
   const split = useStore((s) => s.split);
   const sidebarOpen = useStore((s) => s.sidebarOpen);
   const settings = useStore((s) => s.settings);
+  const locked = useStore((s) => s.lock.locked);
 
   const splitRects = useMemo(
     () => (split ? layoutSplitRects(split) : []),
@@ -360,6 +362,11 @@ export default function App() {
         store.openDefaultLocalShell();
         return;
       }
+      if (is("KeyL", "l") && event.shiftKey) {
+        event.preventDefault();
+        if (store.lock.enabled && !store.lock.locked) void store.lockNow();
+        return;
+      }
       if (is("KeyW", "w") && store.activeTabId) {
         event.preventDefault();
         store.closeTab(store.activeTabId);
@@ -393,6 +400,10 @@ export default function App() {
         <div className="splash-sub">Opening your workspace…</div>
       </div>
     );
+  }
+
+  if (locked) {
+    return <LockScreen />;
   }
 
   return (

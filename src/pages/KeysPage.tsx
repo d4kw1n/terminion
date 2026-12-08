@@ -42,6 +42,24 @@ export function KeysPage() {
   const [importBusy, setImportBusy] = useState(false);
 
   const [viewKey, setViewKey] = useState<KeyEntry | null>(null);
+  const [privateKey, setPrivateKey] = useState<{ key: KeyEntry; pem: string } | null>(null);
+  const [privateBusy, setPrivateBusy] = useState(false);
+
+  const revealPrivate = async (key: KeyEntry) => {
+    setPrivateBusy(true);
+    try {
+      const pem = await api.revealKeyPrivate(key.id);
+      setPrivateKey({ key, pem });
+    } catch (err) {
+      addToast({
+        type: "error",
+        title: "Could not read the private key",
+        message: String(err),
+      });
+    } finally {
+      setPrivateBusy(false);
+    }
+  };
 
   const usage = useMemo(() => {
     const map = new Map<number, number>();
@@ -230,6 +248,13 @@ export function KeysPage() {
                 <div className="key-actions">
                   <button className="btn btn-sm" onClick={() => setViewKey(key)}>
                     <Icon name="eye" size={13} /> Public key
+                  </button>
+                  <button
+                    className="btn btn-sm"
+                    disabled={privateBusy}
+                    onClick={() => void revealPrivate(key)}
+                  >
+                    <Icon name="key" size={13} /> Private key
                   </button>
                   <button
                     className="btn btn-sm"
@@ -440,6 +465,47 @@ export function KeysPage() {
         }
       >
         <pre className="public-key-body">{viewKey?.publicKey}</pre>
+      </Modal>
+
+      <Modal
+        open={privateKey !== null}
+        onClose={() => setPrivateKey(null)}
+        title={privateKey?.key.name ?? "Private key"}
+        subtitle="Keep this secret — anyone with it can sign in as you."
+        width={720}
+        footer={
+          <>
+            <span className="spacer" />
+            <button
+              className="btn"
+              onClick={() => {
+                if (!privateKey) return;
+                void navigator.clipboard.writeText(privateKey.pem);
+                addToast({ type: "success", title: "Private key copied" });
+              }}
+            >
+              <Icon name="copy" size={14} /> Copy
+            </button>
+            <button className="btn btn-primary" onClick={() => setPrivateKey(null)}>
+              Done
+            </button>
+          </>
+        }
+      >
+        {privateKey && (
+          <div className="form-stack">
+            {privateKey.key.hasPassphrase && (
+              <div className="callout callout--page">
+                <Icon name="lock" size={16} />
+                <div>
+                  This key is protected by a passphrase. Terminion stores the
+                  passphrase too, so the block below is the decrypted PEM.
+                </div>
+              </div>
+            )}
+            <pre className="public-key-body">{privateKey.pem}</pre>
+          </div>
+        )}
       </Modal>
     </div>
   );

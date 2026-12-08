@@ -259,6 +259,10 @@ impl FtpManager {
         self.sessions.lock().unwrap().remove(id);
     }
 
+    pub fn disconnect_all(&self) {
+        self.sessions.lock().unwrap().clear();
+    }
+
     fn entry(&self, id: &str) -> Result<Arc<FtpEntry>, String> {
         self.sessions
             .lock()

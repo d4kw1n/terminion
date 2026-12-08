@@ -242,6 +242,10 @@ impl SftpManager {
         self.sessions.lock().unwrap().remove(sftp_id);
     }
 
+    pub fn disconnect_all(&self) {
+        self.sessions.lock().unwrap().clear();
+    }
+
     pub fn session_count(&self) -> usize {
         self.sessions.lock().unwrap().len()
     }

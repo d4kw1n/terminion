@@ -1,9 +1,9 @@
 {
   "name": "terminion",
   "private": true,
-  "version": "0.1.4",
+  "version": "0.1.5",
   "type": "module",
-  "description": "Terminion — a fast, lightweight SSH & SFTP workspace",
+  "description": "Terminion â€” a fast, lightweight SSH & SFTP workspace",
   "scripts": {
     "dev": "vite",
     "build": "tsc --noEmit && vite build",

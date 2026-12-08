@@ -1,5 +1,6 @@
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 use rusqlite::{params, Connection, OptionalExtension, Row};
@@ -9,8 +10,89 @@ use crate::secret;
 
 const SCHEMA_VERSION: i64 = 3;
 
+/// Marker SQLite writes at the start of an unencrypted database file.
+const PLAINTEXT_HEADER: &[u8; 16] = b"SQLite format 3\0";
+
+const SCHEMA_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS groups (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL,
+    color TEXT,
+    sort INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS ssh_keys (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL,
+    key_type TEXT NOT NULL,
+    public_key TEXT NOT NULL,
+    fingerprint TEXT NOT NULL DEFAULT '',
+    comment TEXT,
+    private_key_enc TEXT NOT NULL,
+    passphrase_enc TEXT,
+    created_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS hosts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    label TEXT NOT NULL,
+    hostname TEXT NOT NULL,
+    port INTEGER NOT NULL DEFAULT 22,
+    username TEXT NOT NULL,
+    protocol TEXT NOT NULL DEFAULT 'ssh',
+    os TEXT,
+    auth_type TEXT NOT NULL DEFAULT 'password',
+    password_enc TEXT,
+    key_id INTEGER,
+    group_id INTEGER,
+    tags TEXT NOT NULL DEFAULT '',
+    color TEXT,
+    favorite INTEGER NOT NULL DEFAULT 0,
+    startup_command TEXT,
+    keepalive_secs INTEGER NOT NULL DEFAULT 20,
+    auto_reconnect INTEGER NOT NULL DEFAULT 1,
+    created_at INTEGER NOT NULL,
+    last_used_at INTEGER
+);
+CREATE TABLE IF NOT EXISTS snippets (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    label TEXT NOT NULL,
+    command TEXT NOT NULL,
+    tags TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS known_hosts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    endpoint TEXT NOT NULL UNIQUE,
+    key_type TEXT NOT NULL,
+    fingerprint TEXT NOT NULL,
+    added_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS port_forwards (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    host_id INTEGER NOT NULL,
+    label TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    listen_host TEXT NOT NULL DEFAULT '127.0.0.1',
+    listen_port INTEGER NOT NULL,
+    target_host TEXT,
+    target_port INTEGER,
+    auto_start INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS settings (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_hosts_group ON hosts(group_id);
+CREATE INDEX IF NOT EXISTS idx_forwards_host ON port_forwards(host_id);
+"#;
+
 pub struct Db {
     conn: Mutex<Connection>,
+    path: PathBuf,
+    /// SQLCipher key literal for the open connection, `None` while locked.
+    key: Mutex<Option<String>>,
+    locked: AtomicBool,
 }
 
 fn tags_from_str(raw: &str) -> Vec<String> {
@@ -77,120 +159,172 @@ fn host_from_row(row: &Row<'_>) -> rusqlite::Result<Host> {
 }
 
 impl Db {
-    pub fn open(path: &Path) -> DbResult<Self> {
+    /// Open the database.
+    ///
+    /// `key` is the SQLCipher key literal. When it is `None` the app starts
+    /// locked: an empty in-memory database with the current schema stands in
+    /// until `unlock` swaps in the real, encrypted file.
+    pub fn open(path: &Path, key: Option<&str>) -> DbResult<Self> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
-        let conn = Connection::open(path).map_err(|e| format!("open database: {e}"))?;
-        conn.execute_batch(
-            "PRAGMA journal_mode = WAL;
-             PRAGMA synchronous = NORMAL;
-             PRAGMA foreign_keys = ON;
-             PRAGMA busy_timeout = 5000;",
-        )
-        .map_err(|e| e.to_string())?;
-
-        let version: i64 = conn
-            .query_row("PRAGMA user_version", [], |r| r.get(0))
-            .map_err(|e| e.to_string())?;
-        if version < SCHEMA_VERSION {
-            conn.execute_batch(
-                r#"
-                CREATE TABLE IF NOT EXISTS groups (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    name TEXT NOT NULL,
-                    color TEXT,
-                    sort INTEGER NOT NULL DEFAULT 0,
-                    created_at INTEGER NOT NULL
-                );
-                CREATE TABLE IF NOT EXISTS ssh_keys (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    name TEXT NOT NULL,
-                    key_type TEXT NOT NULL,
-                    public_key TEXT NOT NULL,
-                    fingerprint TEXT NOT NULL DEFAULT '',
-                    comment TEXT,
-                    private_key_enc TEXT NOT NULL,
-                    passphrase_enc TEXT,
-                    created_at INTEGER NOT NULL
-                );
-                CREATE TABLE IF NOT EXISTS hosts (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    label TEXT NOT NULL,
-                    hostname TEXT NOT NULL,
-                    port INTEGER NOT NULL DEFAULT 22,
-                    username TEXT NOT NULL,
-                    protocol TEXT NOT NULL DEFAULT 'ssh',
-                    os TEXT,
-                    auth_type TEXT NOT NULL DEFAULT 'password',
-                    password_enc TEXT,
-                    key_id INTEGER,
-                    group_id INTEGER,
-                    tags TEXT NOT NULL DEFAULT '',
-                    color TEXT,
-                    favorite INTEGER NOT NULL DEFAULT 0,
-                    startup_command TEXT,
-                    keepalive_secs INTEGER NOT NULL DEFAULT 20,
-                    auto_reconnect INTEGER NOT NULL DEFAULT 1,
-                    created_at INTEGER NOT NULL,
-                    last_used_at INTEGER
-                );
-                CREATE TABLE IF NOT EXISTS snippets (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    label TEXT NOT NULL,
-                    command TEXT NOT NULL,
-                    tags TEXT NOT NULL DEFAULT '',
-                    created_at INTEGER NOT NULL
-                );
-                CREATE TABLE IF NOT EXISTS known_hosts (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    endpoint TEXT NOT NULL UNIQUE,
-                    key_type TEXT NOT NULL,
-                    fingerprint TEXT NOT NULL,
-                    added_at INTEGER NOT NULL
-                );
-                CREATE TABLE IF NOT EXISTS port_forwards (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    host_id INTEGER NOT NULL,
-                    label TEXT NOT NULL,
-                    kind TEXT NOT NULL,
-                    listen_host TEXT NOT NULL DEFAULT '127.0.0.1',
-                    listen_port INTEGER NOT NULL,
-                    target_host TEXT,
-                    target_port INTEGER,
-                    auto_start INTEGER NOT NULL DEFAULT 0,
-                    created_at INTEGER NOT NULL
-                );
-                CREATE TABLE IF NOT EXISTS settings (
-                    key TEXT PRIMARY KEY,
-                    value TEXT NOT NULL
-                );
-                CREATE INDEX IF NOT EXISTS idx_hosts_group ON hosts(group_id);
-                CREATE INDEX IF NOT EXISTS idx_forwards_host ON port_forwards(host_id);
-                "#,
-            )
-            .map_err(|e| format!("create schema: {e}"))?;
-
-            // Additive migrations for databases created by older builds. They run
-            // before `user_version` is bumped so a failure cannot leave the file
-            // marked as current while a column is still missing.
-            if version > 0 && version < 2 {
-                // Databases created before FTP hosts existed.
-                add_column_if_missing(&conn, "hosts", "protocol", "TEXT NOT NULL DEFAULT 'ssh'");
+        match key {
+            Some(key) => {
+                let conn = open_encrypted(path, key)?;
+                Ok(Self {
+                    conn: Mutex::new(conn),
+                    path: path.to_path_buf(),
+                    key: Mutex::new(Some(key.to_string())),
+                    locked: AtomicBool::new(false),
+                })
             }
-            if version > 0 && version < 3 {
-                // OS/distro is detected after the first successful SSH connection.
-                add_column_if_missing(&conn, "hosts", "os", "TEXT");
-            }
-
-            conn.pragma_update(None, "user_version", SCHEMA_VERSION)
-                .map_err(|e| e.to_string())?;
+            None => Ok(Self {
+                conn: Mutex::new(placeholder()?),
+                path: path.to_path_buf(),
+                key: Mutex::new(None),
+                locked: AtomicBool::new(true),
+            }),
         }
-
-        Ok(Self {
-            conn: Mutex::new(conn),
-        })
     }
+
+    pub fn is_locked(&self) -> bool {
+        self.locked.load(Ordering::SeqCst)
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Replace the placeholder with the real database, encrypted with `key`.
+    pub fn unlock(&self, key: &str) -> DbResult<()> {
+        let conn = open_encrypted(&self.path, key)?;
+        *self.conn.lock().unwrap() = conn;
+        *self.key.lock().unwrap() = Some(key.to_string());
+        self.locked.store(false, Ordering::SeqCst);
+        Ok(())
+    }
+
+    /// Drop the open connection and fall back to the empty placeholder. Closing
+    /// the connection checkpoints and removes the WAL, so nothing readable is
+    /// left behind on disk.
+    pub fn lock(&self) -> DbResult<()> {
+        let fresh = placeholder()?;
+        *self.conn.lock().unwrap() = fresh;
+        *self.key.lock().unwrap() = None;
+        self.locked.store(true, Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+fn apply_pragmas(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(
+        "PRAGMA journal_mode = WAL;
+         PRAGMA synchronous = NORMAL;
+         PRAGMA foreign_keys = ON;
+         PRAGMA busy_timeout = 5000;",
+    )
+}
+
+fn migrate(conn: &Connection) -> DbResult<()> {
+    let version: i64 = conn
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .map_err(|e| e.to_string())?;
+    if version >= SCHEMA_VERSION {
+        return Ok(());
+    }
+    conn.execute_batch(SCHEMA_SQL)
+        .map_err(|e| format!("create schema: {e}"))?;
+
+    // Always ensure the additive columns exist rather than gating on the
+    // recorded version: `sqlcipher_export` does not carry `user_version`, so a
+    // freshly encrypted copy of an old database reports 0 while still holding
+    // the old columns.
+    add_column_if_missing(conn, "hosts", "protocol", "TEXT NOT NULL DEFAULT 'ssh'");
+    add_column_if_missing(conn, "hosts", "os", "TEXT");
+
+    conn.pragma_update(None, "user_version", SCHEMA_VERSION)
+        .map_err(|e| e.to_string())
+}
+
+/// Empty stand-in used while the workspace is locked.
+fn placeholder() -> DbResult<Connection> {
+    let conn = Connection::open_in_memory().map_err(|e| e.to_string())?;
+    conn.execute_batch(SCHEMA_SQL)
+        .map_err(|e| format!("create schema: {e}"))?;
+    conn.pragma_update(None, "user_version", SCHEMA_VERSION)
+        .map_err(|e| e.to_string())?;
+    Ok(conn)
+}
+
+fn open_encrypted(path: &Path, key: &str) -> DbResult<Connection> {
+    let conn = Connection::open(path).map_err(|e| format!("open database: {e}"))?;
+    // `PRAGMA key` has to be the first statement on the connection and needs the
+    // raw `x'..'` form, so it cannot go through `pragma_update`.
+    conn.execute_batch(&format!("PRAGMA key = \"{key}\";"))
+        .map_err(|e| format!("Could not unlock the database: {e}"))?;
+    // Touch the schema now so a wrong key fails here with a clear message.
+    conn.query_row("SELECT count(*) FROM sqlite_master", [], |r| {
+        r.get::<_, i64>(0)
+    })
+    .map_err(|_| {
+        "Could not open the workspace Ã¢â‚¬â€ the key is wrong or the file is damaged".to_string()
+    })?;
+    apply_pragmas(&conn).map_err(|e| e.to_string())?;
+    migrate(&conn)?;
+    Ok(conn)
+}
+
+/// True when the file still uses the plaintext SQLite header.
+fn is_plaintext_database(path: &Path) -> bool {
+    use std::io::Read;
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut header = [0u8; 16];
+    file.read_exact(&mut header).is_ok() && &header == PLAINTEXT_HEADER
+}
+
+/// Convert a database written by an older build into a SQLCipher-encrypted one.
+pub fn encrypt_existing(path: &Path, key: &str) -> DbResult<()> {
+    if !path.exists() || !is_plaintext_database(path) {
+        return Ok(());
+    }
+    let encrypted = path.with_extension("db.enc");
+    let _ = std::fs::remove_file(&encrypted);
+
+    {
+        let plain = Connection::open(path).map_err(|e| e.to_string())?;
+        // Fold any WAL content into the main file before exporting.
+        let _ = plain.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+        let target = encrypted.display().to_string().replace('\'', "''");
+        plain
+            .execute_batch(&format!(
+                "ATTACH DATABASE '{target}' AS encrypted KEY \"{key}\";
+                 SELECT sqlcipher_export('encrypted');
+                 DETACH DATABASE encrypted;"
+            ))
+            .map_err(|e| format!("Could not encrypt the workspace: {e}"))?;
+    }
+
+    // Prove the copy is readable with this key before the plaintext file is
+    // replaced, so a failed export can never lose the workspace.
+    {
+        let check = Connection::open(&encrypted).map_err(|e| e.to_string())?;
+        check
+            .execute_batch(&format!("PRAGMA key = \"{key}\";"))
+            .map_err(|e| e.to_string())?;
+        check
+            .query_row("SELECT count(*) FROM hosts", [], |r| r.get::<_, i64>(0))
+            .map_err(|e| format!("The encrypted copy could not be verified: {e}"))?;
+    }
+
+    for suffix in ["-wal", "-shm"] {
+        let side = PathBuf::from(format!("{}{suffix}", path.display()));
+        let _ = std::fs::remove_file(side);
+    }
+    std::fs::rename(&encrypted, path)
+        .map_err(|e| format!("Could not replace the workspace file: {e}"))?;
+    Ok(())
 }
 
 // ------------------------------- groups -------------------------------
@@ -362,6 +496,38 @@ impl Db {
             private_key,
             passphrase,
         })
+    }
+
+    /// Decrypt the stored password for a host, for the "show password" action.
+    pub fn host_password(&self, id: i64) -> DbResult<Option<String>> {
+        let conn = self.conn.lock().unwrap();
+        let enc: Option<Option<String>> = conn
+            .query_row(
+                "SELECT password_enc FROM hosts WHERE id = ?1",
+                params![id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        let enc = enc.ok_or_else(|| "Host not found".to_string())?;
+        match enc.filter(|value| !value.is_empty()) {
+            Some(value) => secret::unseal_str(&value).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    /// Decrypt the stored private key for the "show key" action.
+    pub fn key_private(&self, id: i64) -> DbResult<String> {
+        let conn = self.conn.lock().unwrap();
+        let enc: Option<String> = conn
+            .query_row(
+                "SELECT private_key_enc FROM ssh_keys WHERE id = ?1",
+                params![id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        secret::unseal_str(&enc.ok_or_else(|| "Key not found".to_string())?)
     }
 
     pub fn save_host(&self, input: HostInput) -> DbResult<Host> {
@@ -873,13 +1039,15 @@ impl Db {
     }
 }
 
+
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
 
     use rusqlite::Connection;
 
-    use super::Db;
+    use super::{encrypt_existing, is_plaintext_database, Db};
+    use crate::vault;
 
     fn temp_db(tag: &str) -> PathBuf {
         std::env::temp_dir().join(format!(
@@ -888,8 +1056,17 @@ mod tests {
         ))
     }
 
-    fn columns(path: &PathBuf, table: &str) -> Vec<String> {
+    fn cleanup(path: &std::path::Path) {
+        for suffix in ["", "-wal", "-shm", ".enc"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
+    }
+
+    fn columns(path: &std::path::Path, table: &str, key: Option<&str>) -> Vec<String> {
         let conn = Connection::open(path).unwrap();
+        if let Some(key) = key {
+            conn.execute_batch(&format!("PRAGMA key = \"{key}\";")).unwrap();
+        }
         let mut stmt = conn
             .prepare("SELECT name FROM pragma_table_info(?1)")
             .unwrap();
@@ -899,67 +1076,106 @@ mod tests {
             .unwrap()
     }
 
-    #[test]
-    fn upgrades_a_v1_database_without_losing_rows() {
-        let path = temp_db("v1");
-        {
-            let conn = Connection::open(&path).unwrap();
-            conn.execute_batch(
-                r#"
-                CREATE TABLE hosts (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    label TEXT NOT NULL,
-                    hostname TEXT NOT NULL,
-                    port INTEGER NOT NULL DEFAULT 22,
-                    username TEXT NOT NULL,
-                    auth_type TEXT NOT NULL DEFAULT 'password',
-                    password_enc TEXT,
-                    key_id INTEGER,
-                    group_id INTEGER,
-                    tags TEXT NOT NULL DEFAULT '',
-                    color TEXT,
-                    favorite INTEGER NOT NULL DEFAULT 0,
-                    startup_command TEXT,
-                    keepalive_secs INTEGER NOT NULL DEFAULT 20,
-                    auto_reconnect INTEGER NOT NULL DEFAULT 1,
-                    created_at INTEGER NOT NULL,
-                    last_used_at INTEGER
-                );
-                INSERT INTO hosts (label, hostname, username, created_at)
-                    VALUES ('old', 'example.com', 'root', 0);
-                PRAGMA user_version = 1;
-                "#,
-            )
-            .unwrap();
-        }
-
-        let db = Db::open(&path).unwrap();
-        let hosts = db.list_hosts().unwrap();
-        assert_eq!(hosts.len(), 1);
-        assert_eq!(hosts[0].protocol, "ssh");
-        assert!(hosts[0].os.is_none());
-        let cols = columns(&path, "hosts");
-        assert!(cols.contains(&"protocol".to_string()));
-        assert!(cols.contains(&"os".to_string()));
-
-        let _ = std::fs::remove_file(&path);
+    fn write_v1_database(path: &PathBuf) {
+        let conn = Connection::open(path).unwrap();
+        conn.execute_batch(
+            r#"
+            CREATE TABLE hosts (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                label TEXT NOT NULL,
+                hostname TEXT NOT NULL,
+                port INTEGER NOT NULL DEFAULT 22,
+                username TEXT NOT NULL,
+                auth_type TEXT NOT NULL DEFAULT 'password',
+                password_enc TEXT,
+                key_id INTEGER,
+                group_id INTEGER,
+                tags TEXT NOT NULL DEFAULT '',
+                color TEXT,
+                favorite INTEGER NOT NULL DEFAULT 0,
+                startup_command TEXT,
+                keepalive_secs INTEGER NOT NULL DEFAULT 20,
+                auto_reconnect INTEGER NOT NULL DEFAULT 1,
+                created_at INTEGER NOT NULL,
+                last_used_at INTEGER
+            );
+            INSERT INTO hosts (label, hostname, username, created_at)
+                VALUES ('old', 'example.com', 'root', 0);
+            PRAGMA user_version = 1;
+            "#,
+        )
+        .unwrap();
     }
 
     #[test]
-    fn opening_an_existing_database_twice_is_safe() {
-        let path = temp_db("idempotent");
-        {
-            let db = Db::open(&path).unwrap();
-            db.save_group(crate::models::GroupInput {
-                id: None,
-                name: "Work".into(),
-                color: None,
-                sort: None,
-            })
-            .unwrap();
-        }
-        let db = Db::open(&path).unwrap();
+    fn plaintext_databases_are_recognised() {
+        let path = temp_db("header");
+        write_v1_database(&path);
+        assert!(is_plaintext_database(&path));
+        cleanup(&path);
+    }
+
+    #[test]
+    fn plaintext_database_is_encrypted_and_migrated() {
+        let path = temp_db("migrate");
+        write_v1_database(&path);
+
+        let key = vault::sqlcipher_key(&vault::new_data_key().unwrap());
+        encrypt_existing(&path, &key).unwrap();
+        assert!(!is_plaintext_database(&path), "file should be encrypted now");
+
+        let db = Db::open(&path, Some(&key)).unwrap();
+        let hosts = db.list_hosts().unwrap();
+        assert_eq!(hosts.len(), 1, "the existing row must survive");
+        assert_eq!(hosts[0].protocol, "ssh");
+        assert!(hosts[0].os.is_none());
+        let cols = columns(&path, "hosts", Some(&key));
+        assert!(cols.contains(&"protocol".to_string()));
+        assert!(cols.contains(&"os".to_string()));
+
+        drop(db);
+        cleanup(&path);
+    }
+
+    #[test]
+    fn encrypted_database_round_trips_and_locks() {
+        let path = temp_db("enc");
+        let key = vault::sqlcipher_key(&vault::new_data_key().unwrap());
+
+        let db = Db::open(&path, Some(&key)).unwrap();
+        db.save_group(crate::models::GroupInput {
+            id: None,
+            name: "Work".into(),
+            color: None,
+            sort: None,
+        })
+        .unwrap();
         assert_eq!(db.list_groups().unwrap().len(), 1);
-        let _ = std::fs::remove_file(&path);
+
+        // While locked the workspace is empty; unlocking brings it back.
+        db.lock().unwrap();
+        assert!(db.is_locked());
+        assert!(db.list_groups().unwrap().is_empty());
+        db.unlock(&key).unwrap();
+        assert!(!db.is_locked());
+        assert_eq!(db.list_groups().unwrap().len(), 1);
+        drop(db);
+
+        // A different key must not open the file.
+        let wrong = vault::sqlcipher_key(&vault::new_data_key().unwrap());
+        assert!(Db::open(&path, Some(&wrong)).is_err());
+
+        cleanup(&path);
+    }
+
+    #[test]
+    fn locked_placeholder_answers_queries_with_empty_results() {
+        let path = temp_db("locked");
+        let db = Db::open(&path, None).unwrap();
+        assert!(db.is_locked());
+        assert!(db.list_hosts().unwrap().is_empty());
+        assert!(db.list_groups().unwrap().is_empty());
+        assert!(db.get_settings().unwrap().theme == "dark");
+        cleanup(&path);
     }
 }

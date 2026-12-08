@@ -162,6 +162,14 @@ export interface AppInfo {
   dataDir: string;
   platform: string;
   lowMemory: boolean;
+  lockEnabled: boolean;
+  locked: boolean;
+}
+
+export interface LockState {
+  enabled: boolean;
+  locked: boolean;
+  dataDir: string;
 }
 
 export interface ImportResult {

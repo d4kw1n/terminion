@@ -370,4 +370,16 @@ pub struct AppInfo {
     pub data_dir: String,
     pub platform: String,
     pub low_memory: bool,
+    pub lock_enabled: bool,
+    pub locked: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LockState {
+    /// An app password is configured.
+    pub enabled: bool,
+    /// The workspace is closed until the password is entered.
+    pub locked: bool,
+    pub data_dir: String,
 }

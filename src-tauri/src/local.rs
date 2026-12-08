@@ -206,6 +206,12 @@ impl LocalShellManager {
         }
     }
 
+    pub fn close_all(&self) {
+        for session in self.sessions.lock().unwrap().values() {
+            let _ = session.tx.send(LocalCommand::Close);
+        }
+    }
+
     fn send(&self, session_id: &str, command: LocalCommand) -> Result<(), String> {
         let sessions = self.sessions.lock().unwrap();
         let session = sessions

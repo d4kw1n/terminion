@@ -136,6 +136,14 @@ impl TerminalManager {
         self.sessions.lock().unwrap().contains_key(session_id)
     }
 
+    /// Ask every session to disconnect (used when the workspace is locked).
+    pub fn close_all(&self) {
+        let sessions = self.sessions.lock().unwrap();
+        for handle in sessions.values() {
+            let _ = handle.tx.send(SessionCommand::Disconnect);
+        }
+    }
+
     pub fn host_of(&self, session_id: &str) -> Option<i64> {
         self.sessions
             .lock()

@@ -9,6 +9,7 @@ import type {
   KeyEntry,
   KnownHostEntry,
   LocalShellInfo,
+  LockState,
   PageKind,
   Paths,
   PortForward,
@@ -99,6 +100,14 @@ interface AppStore {
   settings: Settings;
   paths: Paths | null;
   appInfo: AppInfo | null;
+  lock: LockState;
+
+  unlock: (password: string) => Promise<boolean>;
+  lockNow: () => Promise<void>;
+  refreshLock: () => Promise<void>;
+  setPassword: (password: string) => Promise<boolean>;
+  removePassword: (password: string) => Promise<boolean>;
+  changePassword: (current: string, next: string) => Promise<boolean>;
 
   tabs: Tab[];
   activeTabId: string | null;
@@ -263,6 +272,7 @@ export const useStore = create<AppStore>((set, get) => ({
   settings: DEFAULT_SETTINGS,
   paths: null,
   appInfo: null,
+  lock: { enabled: false, locked: false, dataDir: "" },
 
   tabs: [],
   activeTabId: null,
@@ -283,8 +293,17 @@ export const useStore = create<AppStore>((set, get) => ({
   online: navigator.onLine,
 
   bootstrap: async () => {
+    const lock = await api.getLockState().catch(
+      () => ({ enabled: false, locked: false, dataDir: "" }) as LockState,
+    );
+    set({ lock });
+    if (lock.locked) {
+      // Nothing is readable until the password unwraps the database key.
+      set({ ready: true });
+      return;
+    }
     // Each slice loads independently: one failing query must not blank the
-    // whole workspace (which reads like data loss).
+    // whole workspace (which would read like data loss).
     const settle = async <T,>(call: Promise<T>, fallback: T): Promise<T> => {
       try {
         return await call;
@@ -345,6 +364,100 @@ export const useStore = create<AppStore>((set, get) => ({
     set({ forwards, runningForwards });
   },
   refreshKnownHosts: async () => set({ knownHosts: await api.listKnownHosts() }),
+
+  unlock: async (password) => {
+    try {
+      await api.unlockApp(password);
+    } catch {
+      return false;
+    }
+    await get().bootstrap();
+    return true;
+  },
+
+  lockNow: async () => {
+    try {
+      await api.lockApp();
+    } catch (err) {
+      get().addToast({ type: "error", title: "Could not lock", message: String(err) });
+      return;
+    }
+    // Drop everything decrypted from memory so the UI cannot show stale data.
+    set({
+      tabs: [],
+      activeTabId: null,
+      lastTerminalId: null,
+      split: null,
+      tabGroups: [],
+      transfers: [],
+      hosts: [],
+      groups: [],
+      keys: [],
+      snippets: [],
+      forwards: [],
+      knownHosts: [],
+      runningForwards: {},
+      editor: { open: false, host: null, prefill: null },
+      groupEditor: { open: false, group: null },
+      confirm: null,
+      toasts: [],
+      paletteOpen: false,
+      search: "",
+    });
+    await get().refreshLock();
+  },
+
+  refreshLock: async () => {
+    const lock = await api.getLockState().catch(() => null);
+    if (lock) set({ lock });
+  },
+
+  setPassword: async (password) => {
+    try {
+      await api.setAppPassword(password);
+      await get().refreshLock();
+      get().addToast({
+        type: "success",
+        title: "App password set",
+        message: "Terminion will ask for it the next time it starts.",
+      });
+      return true;
+    } catch (err) {
+      get().addToast({ type: "error", title: "Could not set the password", message: String(err) });
+      return false;
+    }
+  },
+
+  removePassword: async (password) => {
+    try {
+      await api.removeAppPassword(password);
+      await get().refreshLock();
+      get().addToast({ type: "success", title: "App password removed" });
+      return true;
+    } catch (err) {
+      get().addToast({
+        type: "error",
+        title: "Could not remove the password",
+        message: String(err),
+      });
+      return false;
+    }
+  },
+
+  changePassword: async (current, next) => {
+    try {
+      await api.changeAppPassword(current, next);
+      get().addToast({ type: "success", title: "App password changed" });
+      return true;
+    } catch (err) {
+      get().addToast({
+        type: "error",
+        title: "Could not change the password",
+        message: String(err),
+      });
+      return false;
+    }
+  },
 
   openTerminal: (hostId, activate = true) => {
     const host = get().hosts.find((h) => h.id === hostId);

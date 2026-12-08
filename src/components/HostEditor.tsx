@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 
 import { Icon } from "./Icon";
 import { Modal, Switch } from "./Modal";
+import { api } from "../lib/api";
 import { emptyHostInput, hostToInput } from "../lib/hosts";
 import { HOST_COLORS } from "../lib/utils";
 import { useStore } from "../store";
@@ -56,12 +57,14 @@ export function HostEditor() {
   const saveHost = useStore((s) => s.saveHost);
   const openTerminal = useStore((s) => s.openTerminal);
   const openPage = useStore((s) => s.openPage);
+  const addToast = useStore((s) => s.addToast);
   const defaults = useStore((s) => s.settings);
 
   const [tab, setTab] = useState<EditorTab>("general");
   const [form, setForm] = useState<FormState>(() => formFrom(null, null));
   const [password, setPassword] = useState("");
   const [showPassword, setShowPassword] = useState(false);
+  const [revealing, setRevealing] = useState(false);
   const [errors, setErrors] = useState<Record<string, string>>({});
   const [saving, setSaving] = useState(false);
 
@@ -80,6 +83,7 @@ export function HostEditor() {
     setForm(next);
     setPassword("");
     setShowPassword(false);
+    setRevealing(false);
     setErrors({});
     setSaving(false);
   }, [editor.open, editor.host, editor.prefill, defaults.keepaliveSecs, defaults.autoReconnect]);
@@ -96,6 +100,29 @@ export function HostEditor() {
 
   const patch = (updates: Partial<FormState>) =>
     setForm((prev) => ({ ...prev, ...updates }));
+
+  /// Fill the field with the password that is stored for this host.
+  const revealSaved = async () => {
+    if (!editor.host) return;
+    setRevealing(true);
+    try {
+      const value = await api.revealHostPassword(editor.host.id);
+      if (!value) {
+        addToast({ type: "info", title: "No password saved for this host" });
+        return;
+      }
+      setPassword(value);
+      setShowPassword(true);
+    } catch (err) {
+      addToast({
+        type: "error",
+        title: "Could not read the saved password",
+        message: String(err),
+      });
+    } finally {
+      setRevealing(false);
+    }
+  };
 
   const switchProtocol = (protocol: HostProtocol) => {
     if (protocol === "ftp" && tab === "advanced") setTab("general");
@@ -414,6 +441,16 @@ export function HostEditor() {
                   <Icon name={showPassword ? "eye-off" : "eye"} size={15} />
                 </button>
               </div>
+              {editor.host?.hasPassword && !password && (
+                <button
+                  type="button"
+                  className="link-btn"
+                  disabled={revealing}
+                  onClick={() => void revealSaved()}
+                >
+                  {revealing ? "Reading…" : "Reveal saved password"}
+                </button>
+              )}
               {editor.host?.hasPassword ? (
                 <span className="hint">
                   A password is saved. Leave the field empty to keep it.

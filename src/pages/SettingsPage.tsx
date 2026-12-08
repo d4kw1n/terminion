@@ -1,6 +1,7 @@
 import type { ReactNode } from "react";
 
 import { Icon } from "../components/Icon";
+import { AppLockCard } from "../components/AppLockCard";
 import { Switch } from "../components/Modal";
 import { api } from "../lib/api";
 import { TERMINAL_THEMES, terminalTheme } from "../lib/terminalThemes";
@@ -356,6 +357,13 @@ export function SettingsPage() {
               onChange={(value) => update({ confirmClose: value })}
             />
           </Row>
+        </Section>
+
+        <Section
+          title="Security"
+          description="The workspace database is encrypted at rest. An app password additionally locks it behind a prompt."
+        >
+          <AppLockCard />
         </Section>
 
         <Section title="About">

@@ -10,6 +10,7 @@ import type {
   KeyEntry,
   KnownHostEntry,
   LocalShellInfo,
+  LockState,
   Paths,
   PortForward,
   PortForwardInput,
@@ -229,6 +230,19 @@ export const api = {
   getPaths: () => invoke<Paths>("get_paths"),
   getAppInfo: () => invoke<AppInfo>("get_app_info"),
   setLowMemory: (enabled: boolean) => invoke<void>("set_low_memory", { enabled }),
+
+  // app lock
+  getLockState: () => invoke<LockState>("get_lock_state"),
+  unlockApp: (password: string) => invoke<void>("unlock_app", { password }),
+  lockApp: () => invoke<void>("lock_app"),
+  setAppPassword: (password: string) => invoke<void>("set_app_password", { password }),
+  removeAppPassword: (password: string) =>
+    invoke<void>("remove_app_password", { password }),
+  changeAppPassword: (current: string, next: string) =>
+    invoke<void>("change_app_password", { current, next }),
+  revealHostPassword: (id: number) =>
+    invoke<string | null>("reveal_host_password", { id }),
+  revealKeyPrivate: (id: number) => invoke<string>("reveal_key_private", { id }),
   processStats: () => invoke<ProcessStats>("process_stats"),
   revealPath: (path: string) => invoke<void>("reveal_path", { path }),
   openFolder: (path: string) => invoke<void>("open_folder", { path }),

@@ -11,6 +11,7 @@ use crate::ssh::ftp::FtpInfo;
 use crate::ssh::sftp::SftpInfo;
 use crate::ssh::terminal::SessionCommand;
 use crate::sysmon::ProcessStats;
+use crate::vault;
 use crate::AppState;
 
 // ------------------------------ hosts/groups ------------------------------
@@ -823,12 +824,113 @@ pub fn get_paths(state: State<'_, AppState>) -> Result<Paths, String> {
 
 #[tauri::command]
 pub fn get_app_info(state: State<'_, AppState>) -> AppInfo {
+    let lock_enabled = vault::read_key_file(&state.data_dir)
+        .ok()
+        .flatten()
+        .map(|file| file.is_password_mode())
+        .unwrap_or(false);
     AppInfo {
         version: env!("CARGO_PKG_VERSION").to_string(),
         data_dir: state.data_dir.display().to_string(),
         platform: format!("{} {}", std::env::consts::OS, std::env::consts::ARCH),
         low_memory: crate::low_memory_marker_path().exists(),
+        lock_enabled,
+        locked: state.db.is_locked(),
     }
+}
+
+// ------------------------------ app lock ------------------------------
+
+#[tauri::command]
+pub fn get_lock_state(state: State<'_, AppState>) -> LockState {
+    let enabled = vault::read_key_file(&state.data_dir)
+        .ok()
+        .flatten()
+        .map(|file| file.is_password_mode())
+        .unwrap_or(false);
+    LockState {
+        enabled,
+        locked: state.db.is_locked(),
+        data_dir: state.data_dir.display().to_string(),
+    }
+}
+
+#[tauri::command]
+pub fn unlock_app(state: State<'_, AppState>, password: String) -> Result<(), String> {
+    let file = vault::read_key_file(&state.data_dir)?
+        .ok_or_else(|| "This workspace has no key file".to_string())?;
+    let key = vault::unwrap_data_key(&file, Some(&password))?;
+    state.db.unlock(&vault::sqlcipher_key(&key))?;
+    *state.data_key.lock().unwrap() = Some(key);
+    // The known-host cache was built from the placeholder; rebuild it.
+    if let Ok(map) = state.db.known_hosts_map() {
+        *state.known.lock().unwrap() = map;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn lock_app(state: State<'_, AppState>) -> Result<(), String> {
+    // Tear down everything that could keep talking to a server before the
+    // database goes away underneath it.
+    state.forwards.stop_all();
+    state.terminals.close_all();
+    state.local.close_all();
+    state.sftp.disconnect_all();
+    state.ftp.disconnect_all();
+    state.db.lock()?;
+    *state.data_key.lock().unwrap() = None;
+    state.known.lock().unwrap().clear();
+    Ok(())
+}
+
+#[tauri::command]
+pub fn set_app_password(state: State<'_, AppState>, password: String) -> Result<(), String> {
+    vault::validate_password(&password)?;
+    let key = state
+        .data_key
+        .lock()
+        .unwrap()
+        .clone()
+        .ok_or_else(|| "Unlock the workspace before setting a password".to_string())?;
+    let file = vault::wrap_data_key(&key, Some(&password))?;
+    vault::write_key_file(&state.data_dir, &file)
+}
+
+#[tauri::command]
+pub fn remove_app_password(state: State<'_, AppState>, password: String) -> Result<(), String> {
+    let file = vault::read_key_file(&state.data_dir)?
+        .ok_or_else(|| "This workspace has no key file".to_string())?;
+    let key = vault::unwrap_data_key(&file, Some(&password))?;
+    let sealed = vault::wrap_data_key(&key, None)?;
+    vault::write_key_file(&state.data_dir, &sealed)
+}
+
+#[tauri::command]
+pub fn change_app_password(
+    state: State<'_, AppState>,
+    current: String,
+    next: String,
+) -> Result<(), String> {
+    vault::validate_password(&next)?;
+    let file = vault::read_key_file(&state.data_dir)?
+        .ok_or_else(|| "This workspace has no key file".to_string())?;
+    let key = vault::unwrap_data_key(&file, Some(&current))?;
+    let updated = vault::wrap_data_key(&key, Some(&next))?;
+    vault::write_key_file(&state.data_dir, &updated)
+}
+
+#[tauri::command]
+pub fn reveal_host_password(
+    state: State<'_, AppState>,
+    id: i64,
+) -> Result<Option<String>, String> {
+    state.db.host_password(id)
+}
+
+#[tauri::command]
+pub fn reveal_key_private(state: State<'_, AppState>, id: i64) -> Result<String, String> {
+    state.db.key_private(id)
 }
 
 #[tauri::command]

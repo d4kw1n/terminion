@@ -11,7 +11,12 @@ test, network fuzzing exercise, or Windows kernel/DPAPI review.
 The application has a reasonable security posture for a local-first desktop SSH client:
 
 - machine-local storage, no account, telemetry or update service;
-- passwords, private keys and key passphrases sealed with Windows DPAPI;
+- the SQLite database is a **SQLCipher** database keyed with a random 256-bit data
+  key, so the file is unreadable without it;
+- an optional **app password** wraps that data key with Argon2id + AES-256-GCM and
+  gates launch behind a lock screen;
+- passwords, private keys and key passphrases are additionally sealed with Windows
+  DPAPI;
 - SSH host keys checked with SHA-256 fingerprints (trust on first use);
 - parameterized SQLite queries;
 - minimal Tauri capabilities (no shell/fs plugin, no remote web content);
@@ -42,7 +47,7 @@ and an unsigned installer.
 | T-08 | Medium | Open | Dynamic SOCKS5 has no authentication. It binds to `127.0.0.1` by default, but the bind address is editable; `0.0.0.0` creates an open LAN proxy. |
 | T-09 | Medium | Partially mitigated | Binaries now have a locally trusted self-signed Authenticode signature; a public CA certificate and signed update channel are still preferable. |
 | T-10 | Low | Open | DPAPI protects against other Windows users, not against malware running as the same user. Secrets are ordinary Rust `String`s without zeroization. |
-| T-11 | Low | Open | Host names, usernames, snippets, startup commands and known-host metadata are stored unencrypted in SQLite. SSH private keys/passwords/passphrases are sealed. |
+| T-11 | Low | Fixed | Host names, usernames, snippets, startup commands and known-host metadata used to be plaintext in SQLite. The whole database is now SQLCipher-encrypted. |
 | T-12 | Low | Open | FTP passive mode trusts the address advertised by the server; a malicious FTP server can direct the data connection to another host/port (SSRF/port-scan style behaviour). |
 | T-13 | Low | Open | Rust dependency advisory scan could not be completed in this environment (`index.crates.io` DNS unavailable). `npm audit` reported zero vulnerabilities. |
 | T-14 | Info | Open | The main window webview can invoke custom Tauri commands; an XSS in the frontend would be high impact (remote commands, stored credentials, local file writes). No XSS sink was found in the reviewed code. |
@@ -163,12 +168,15 @@ theft. It does not protect against malware running as the same user, which can c
 model, use `secrecy`/`zeroize`, avoid unnecessary clones, and disable crash dumps/WER
 collection for the process.
 
-### T-11 — Plaintext metadata and snippets (Low, open)
+### T-11 — Plaintext metadata (Low, fixed in 0.1.5)
 
-Only credential material is sealed. Server names, usernames, tags, snippets, startup
-commands and known-host fingerprints are plaintext in `%APPDATA%\com.terminion.app`.
-If snippets or startup commands contain tokens, those values are not protected at rest.
-Document this, or encrypt selected fields with DPAPI and expand them only when needed.
+Only credential material used to be sealed; server names, usernames, tags, snippets,
+startup commands and known-host fingerprints were plaintext in
+`%APPDATA%\com.terminion.app`.
+
+The database is now a SQLCipher database (`PRAGMA key` with a raw 256-bit key), so the
+entire file — schema, metadata and credentials — is encrypted at rest. See
+[Encryption at rest](#encryption-at-rest-015) for the key management model.
 
 ### T-12 — FTP passive-mode address trust (Low, open)
 
@@ -186,6 +194,36 @@ control connection’s host is a sensible hardening.
 - Current direct pins observed: Tauri `2.12.5`, Wry `0.57.1`, russh `0.65.1`,
   russh-sftp `3`, suppaftp `12.2.1`, ring `0.17.14`, rustls `0.23.46`,
   rusqlite `0.41.1` / libsqlite3-sys `0.39.1`.
+
+## Encryption at rest (0.1.5)
+
+`terminion.db` is a SQLCipher database. It is keyed with a random 256-bit **data key**
+that never changes, so enabling, changing or removing the app password only re-wraps
+that key — the database is never re-encrypted in place.
+
+| State | `terminion.key` contents | Launch behaviour |
+| --- | --- | --- |
+| No app password | data key sealed with DPAPI (`mode: "dpapi"`) | opens automatically |
+| App password set | data key wrapped with Argon2id + AES-256-GCM (`mode: "password"`) | lock screen until the password is entered |
+
+- KDF: Argon2id, 64 MiB memory, 3 passes, 1 lane, 16-byte random salt per wrap.
+- Wrapping: AES-256-GCM with a fresh 12-byte nonce; a wrong password fails the GCM tag,
+  which is also how the password is verified (no separate verifier is stored).
+- The key file is written to a temporary name and renamed, so an interrupted write
+  cannot leave a half-written key behind.
+- Databases created by 0.1.4 and earlier are converted on first launch with
+  `sqlcipher_export`; the plaintext file is replaced, and its `-wal`/`-shm` sidecars are
+  removed.
+- Locking closes every terminal, SFTP/FTP session and tunnel, then drops the open
+  connection so SQLite checkpoints and removes the WAL. Nothing readable is left on
+  disk, and the in-memory UI state is cleared.
+
+Residual risks:
+
+- While unlocked, the data key lives in process memory for the session.
+- A crash while unlocked leaves an encrypted database plus a DPAPI-sealed key file; the
+  data is still encrypted, but the app will open itself again on the next start.
+- Losing the app password means losing the data — there is no recovery path by design.
 
 ## Positive controls verified
 

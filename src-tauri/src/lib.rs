@@ -5,6 +5,7 @@ mod models;
 mod secret;
 mod ssh;
 mod sysmon;
+mod vault;
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -30,6 +31,8 @@ pub struct AppState {
     pub forwards: Arc<ForwardManager>,
     pub monitor: Arc<ProcessMonitor>,
     pub data_dir: PathBuf,
+    /// Raw data key for the encrypted database. Only present while unlocked.
+    pub data_key: Mutex<Option<Vec<u8>>>,
 }
 
 /// Marker read before WebView2 starts. Kept outside SQLite so it can be
@@ -64,7 +67,27 @@ pub fn run() {
             std::fs::create_dir_all(&data_dir)
                 .map_err(|e| format!("Could not create {}: {e}", data_dir.display()))?;
 
-            let db = Arc::new(Db::open(&data_dir.join("terminion.db"))?);
+            let db_path = data_dir.join("terminion.db");
+            // The database is always SQLCipher-encrypted. The data key is either
+            // sealed with DPAPI (no app password) or wrapped with the master
+            // password, in which case the app starts locked.
+            let key_file = vault::read_key_file(&data_dir)?;
+            let (data_key, locked) = match key_file {
+                Some(file) if file.is_password_mode() => (None::<Vec<u8>>, true),
+                Some(file) => (Some(vault::unwrap_data_key(&file, None)?), false),
+                None => {
+                    let key = vault::new_data_key()?;
+                    vault::write_key_file(&data_dir, &vault::wrap_data_key(&key, None)?)?;
+                    (Some(key.to_vec()), false)
+                }
+            };
+            let key_literal = data_key.as_ref().map(|key| vault::sqlcipher_key(key));
+            if let Some(literal) = key_literal.as_deref() {
+                // Upgrades from a build that stored the database in plaintext.
+                db::encrypt_existing(&db_path, literal)?;
+            }
+
+            let db = Arc::new(Db::open(&db_path, key_literal.as_deref())?);
             let known_map = db.known_hosts_map().unwrap_or_default();
             let known: KnownHosts = Arc::new(Mutex::new(known_map));
 
@@ -92,9 +115,12 @@ pub fn run() {
                 forwards: forwards.clone(),
                 monitor: Arc::new(ProcessMonitor::new()),
                 data_dir,
+                data_key: Mutex::new(data_key),
             });
 
-            forwards.autostart();
+            if !locked {
+                forwards.autostart();
+            }
 
             #[cfg(windows)]
             {
@@ -200,6 +226,14 @@ pub fn run() {
             commands::save_settings,
             commands::get_paths,
             commands::get_app_info,
+            commands::get_lock_state,
+            commands::unlock_app,
+            commands::lock_app,
+            commands::set_app_password,
+            commands::remove_app_password,
+            commands::change_app_password,
+            commands::reveal_host_password,
+            commands::reveal_key_private,
             commands::set_low_memory,
             commands::process_stats,
             commands::reveal_path,

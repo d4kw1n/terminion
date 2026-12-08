@@ -10,8 +10,8 @@ to Termius, built with Rust + Tauri and a GPU-rendered terminal.
 The latest private build is available under **Releases**:
 [github.com/d4kw1n/terminion/releases/latest](https://github.com/d4kw1n/terminion/releases/latest)
 
-- `Terminion_0.1.4_x64-setup.exe` — per-user installer.
-- `Terminion_0.1.4_portable.exe` — portable executable.
+- `Terminion_0.1.5_x64-setup.exe` — per-user installer.
+- `Terminion_0.1.5_portable.exe` — portable executable.
 - `SHA256SUMS.txt` — checksums for both files.
 - `Terminion-CodeSigning.cer` — public certificate for the local self-signed signature.
 
@@ -29,8 +29,9 @@ only if you trust it. SmartScreen may still warn because the certificate is self
   appliances. No shelling out to `ssh.exe`, no Node runtime in the middle.
 - **Built for flaky networks.** Keepalives, TCP-level probes, automatic reconnect with
   backoff, and a terminal scrollback that survives a reconnect.
-- **Local-first by design.** No account, no cloud sync, no telemetry. Credentials are
-  sealed with Windows DPAPI on this machine.
+- **Local-first by design.** No account, no cloud sync, no telemetry. The whole
+  workspace database is encrypted with SQLCipher, and an optional app password
+  locks it behind a prompt at launch.
 
 ## Features
 
@@ -124,6 +125,8 @@ Authentication errors and host-key mismatches are treated as fatal and do not lo
 ### Keys, snippets, known hosts
 
 - Generate Ed25519 keys, import OpenSSH/PEM/PuTTY keys with passphrases.
+- **View secrets when you need them:** reveal a saved host password from the host
+  editor, or open the full private key PEM from the keys page.
 - Copy public keys, inspect fingerprints, see which hosts use a key.
 - Snippets: named commands you can fire into the active terminal from the sidebar,
   terminal toolbar, or command palette.
@@ -230,9 +233,17 @@ to `tools/mock/authorized_keys` to test key authentication.
 A focused source review, including the download path-traversal fix and remaining
 protocol trade-offs, is available in [docs/SECURITY-REVIEW.md](docs/SECURITY-REVIEW.md).
 
-- Passwords, private keys and key passphrases are encrypted with **Windows DPAPI**
-  (current user scope) before they touch SQLite. Copying the database alone does not
-  reveal credentials.
+- **The database is encrypted at rest.** `terminion.db` is a SQLCipher database keyed
+  with a random 256-bit data key. Copying the file alone does not reveal hosts,
+  snippets or credentials.
+- **App lock.** Set a password in *Settings → Security* and Terminion asks for it at
+  launch; the data key is wrapped with Argon2id + AES-256-GCM and cannot be unwrapped
+  without it. `Ctrl+Shift+L` locks immediately (open sessions and tunnels are closed).
+  Without a password the data key is sealed with Windows DPAPI instead, so the app
+  opens itself.
+- Passwords, private keys and key passphrases are additionally sealed with **Windows
+  DPAPI** (current user scope) before they are written, so they stay protected even
+  with the database key present.
 - Plain FTP is unencrypted by design (RFC 959). Credentials and files cross the network
   in the clear; Terminion marks FTP hosts and only offers the protocol for legacy
   devices. Use SSH/SFTP whenever possible.
